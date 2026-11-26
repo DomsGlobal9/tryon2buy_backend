@@ -246,12 +246,11 @@ router.post('/api/tryon/generate', optionalAuthenticateUser, async (req, res) =>
     const parentAsset = req.body.parent_generation_id
       ? await prisma.asset.findUnique({ where: { id: req.body.parent_generation_id } })
       : null;
-    if (!ownerVendorId && parentAsset) {
-       if (parentAsset.vendorId) {
-         ownerVendorId = parentAsset.vendorId;
-       }
-    } else if (!ownerVendorId && req.body.vendorId) {
-       ownerVendorId = req.body.vendorId;
+    // The shop a result belongs to comes from the signed-in vendor or the look being tried on,
+    // never from the request body: a body vendorId let anyone post a picture into any shop's
+    // public gallery, or skip the watermark by naming a shop that has it switched off.
+    if (!ownerVendorId && parentAsset && parentAsset.vendorId) {
+       ownerVendorId = parentAsset.vendorId;
     }
 
     // A shopper's try-on of an existing look sends no category, and a missing category means saree
@@ -259,7 +258,10 @@ router.post('/api/tryon/generate', optionalAuthenticateUser, async (req, res) =>
     // tried on unless the caller sends one. The dupatta style picture is NOT inherited: the look's
     // picture already shows the dupatta in that drape, and in a test (26 Nov) the style picture's
     // own short-sleeved blouse leaked into a sleeveless look.
-    const category = req.body.category || parentAsset?.metadata?.category || undefined;
+    // B2B looks made before 26 Nov keep their category only on the product record.
+    const category = req.body.category || parentAsset?.metadata?.category
+      || (parentAsset && (await prisma.product.findFirst({ where: { primaryAssetId: parentAsset.id }, select: { category: true } }))?.category)
+      || undefined;
     const dupattaStyleUrl = getDupattaStyleId(dupatta_style_url) ? dupatta_style_url : null;
 
     // --- CREDIT LIMIT LOGIC --- (shared with change-background and modify-outfit)
@@ -296,7 +298,7 @@ router.post('/api/tryon/generate', optionalAuthenticateUser, async (req, res) =>
     // Create Asset record with status PROCESSING
     const asset = await prisma.asset.create({
       data: {
-        vendorId: req.userRole === 'vendor' ? null : (req.body.vendorId || null), // Temporary for vendors, but tracked for customers
+        vendorId: null, // set by save-to-library when a vendor keeps the look; never taken from the body
         customerId: null,
         garmentId: garment_id || null,
         imageUrl: human_image_url, // Temporary until result is ready
@@ -306,6 +308,8 @@ router.post('/api/tryon/generate', optionalAuthenticateUser, async (req, res) =>
           mode,
           phase,
           parentGenerationId: parentGenId,
+          // Who made it, so only that vendor can save it to their library (save-to-library).
+          ...(req.userRole === 'vendor' && req.vendorId ? { createdByVendorId: req.vendorId } : {}),
           catalogProductId: catalog_product_id || null,
           category: category || null,
           garmentImageUrl: primaryGarmentUrl,
@@ -561,7 +565,7 @@ router.get('/api/tryon/generations/:id', async (req, res) => {
       return res.status(404).json({ error: 'Generation not found.' });
     }
 
-    const product = await prisma.product.findFirst({ where: { primaryAssetId: asset.id }, select: { title: true } });
+    const product = await prisma.product.findFirst({ where: { primaryAssetId: asset.id }, select: { title: true, category: true } });
 
     // Public and unauthenticated (it backs the shareable /tryon/:id link), so it returns only
     // what that page needs. humanImageUrl and customerId used to be here: the person's own
@@ -573,7 +577,8 @@ router.get('/api/tryon/generations/:id', async (req, res) => {
       garmentId: asset.garmentId,
       mode: asset.metadata?.mode || 'with_garment',
       phase: asset.metadata?.phase || 1,
-      category: asset.metadata?.category || null,
+      // Older B2B looks have no category on the picture, only on their product.
+      category: asset.metadata?.category || product?.category || null,
       garmentImageUrl: asset.metadata?.garmentImageUrl || '',
       // Until COMPLETED, imageUrl still holds the placeholder the row was created with -- the
       // customer's own photo (see generation-status above).
@@ -1003,6 +1008,15 @@ router.post('/api/tryon/save-to-library', authenticateVendor, async (req, res) =
     if (!asset) {
       return res.status(404).json({ error: 'Asset not found' });
     }
+    // Any signed-in account could move ANY look into its library by id -- including another
+    // shop's published looks (their ids are on the public shop page) and shoppers' try-ons,
+    // which carry the shopper's own photo. Only an unclaimed look this vendor made can be saved.
+    const madeBy = asset.metadata?.createdByVendorId;
+    const takenByOther = asset.vendorId && asset.vendorId !== req.vendorId;
+    const shopperTryon = asset.metadata?.phase === 2 || !!asset.metadata?.parentGenerationId;
+    if (takenByOther || shopperTryon || (madeBy && madeBy !== req.vendorId)) {
+      return res.status(404).json({ error: 'Asset not found' });
+    }
 
     // Save to the vendor's library
     const updated = await prisma.asset.update({
@@ -1052,22 +1066,22 @@ router.post('/api/tryon/catalog/generate', authenticateVendor, async (req, res) 
       LEHANGA: [
         {
           default: 'https://gsriztjnocjwgqkaxhhz.supabase.co/storage/v1/object/public/tryon-fits/default%20models/lehanga/lehanga1_default.png',
-          style_1: 'https://gsriztjnocjwgqkaxhhz.supabase.co/storage/v1/object/public/tryon-fits/default%20models/lehanga/lehanga1_duppata.png',
+          style_1: 'https://gsriztjnocjwgqkaxhhz.supabase.co/storage/v1/object/public/tryon-fits/default%20models/lehanga/lehanga1_duppat.png',
           style_2: 'https://gsriztjnocjwgqkaxhhz.supabase.co/storage/v1/object/public/tryon-fits/default%20models/lehanga/lehanga1_default.png'
         },
         {
           default: 'https://gsriztjnocjwgqkaxhhz.supabase.co/storage/v1/object/public/tryon-fits/default%20models/lehanga/lehanga2_default.png',
-          style_1: 'https://gsriztjnocjwgqkaxhhz.supabase.co/storage/v1/object/public/tryon-fits/default%20models/lehanga/lehanga2_duppata.png',
+          style_1: 'https://gsriztjnocjwgqkaxhhz.supabase.co/storage/v1/object/public/tryon-fits/default%20models/lehanga/lehanga2_duppat.png',
           style_2: 'https://gsriztjnocjwgqkaxhhz.supabase.co/storage/v1/object/public/tryon-fits/default%20models/lehanga/lehanga2_default.png'
         },
         {
           default: 'https://gsriztjnocjwgqkaxhhz.supabase.co/storage/v1/object/public/tryon-fits/default%20models/lehanga/lehanga3_default.png',
-          style_1: 'https://gsriztjnocjwgqkaxhhz.supabase.co/storage/v1/object/public/tryon-fits/default%20models/lehanga/lehanga3_duppata.png',
+          style_1: 'https://gsriztjnocjwgqkaxhhz.supabase.co/storage/v1/object/public/tryon-fits/default%20models/lehanga/lehanga3_duppa.png',
           style_2: 'https://gsriztjnocjwgqkaxhhz.supabase.co/storage/v1/object/public/tryon-fits/default%20models/lehanga/lehanga3_default.png'
         },
         {
           default: 'https://gsriztjnocjwgqkaxhhz.supabase.co/storage/v1/object/public/tryon-fits/default%20models/lehanga/lehanga4_default.png',
-          style_1: 'https://gsriztjnocjwgqkaxhhz.supabase.co/storage/v1/object/public/tryon-fits/default%20models/lehanga/lehanga4_duppatta.png',
+          style_1: 'https://gsriztjnocjwgqkaxhhz.supabase.co/storage/v1/object/public/tryon-fits/default%20models/lehanga/lehanga4_duppata.png',
           style_2: 'https://gsriztjnocjwgqkaxhhz.supabase.co/storage/v1/object/public/tryon-fits/default%20models/lehanga/lehanga4_default.png'
         }
       ],
@@ -1121,6 +1135,14 @@ router.post('/api/tryon/catalog/generate', authenticateVendor, async (req, res) 
       }
     });
 
+    // Charged like a workspace drape (unlimited accounts pass free). It used to be free to any
+    // signed-in account -- including a merchant account anyone can register -- so unlimited AI.
+    const charge = await chargeCredit(req, { bucket: 'drapeCredits', outOfCreditsMessage: 'You have used your 10 free drapes. Please Contact Us.' });
+    if (!charge.ok) {
+      await prisma.asset.delete({ where: { id: asset.id } }).catch(() => {});
+      return res.status(charge.status).json(charge.body);
+    }
+
     try {
       const result = await runTryOn(parsedGarmentUrl, human_image_url, category, 'results/catalog-preview', false, false, req.vendorId, dupatta_style_url);
       await prisma.asset.update({
@@ -1134,6 +1156,7 @@ router.post('/api/tryon/catalog/generate', authenticateVendor, async (req, res) 
       res.json({ success: true, result_image_url: result.resultImageUrl, generation_id: asset.id });
     } catch (pipelineErr) {
       await prisma.asset.update({ where: { id: asset.id }, data: { status: 'FAILED' } });
+      await charge.refund();
       throw pipelineErr;
     }
   } catch (err) {
@@ -1152,7 +1175,9 @@ router.post('/api/tryon/catalog/save', authenticateVendor, async (req, res) => {
     }
 
     const asset = await prisma.asset.findUnique({ where: { id: generation_id } });
-    if (!asset || asset.status !== 'COMPLETED') {
+    // Only a look this account made (catalog/generate stamps vendorId). Without this, saving
+    // another shop's look and then deleting the product deleted THEIR look and its try-ons.
+    if (!asset || asset.status !== 'COMPLETED' || asset.vendorId !== req.vendorId) {
       return res.status(400).json({ error: 'Invalid or incomplete generation asset' });
     }
 

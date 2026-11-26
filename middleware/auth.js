@@ -15,6 +15,8 @@ function authenticateVendor(req, res, next) {
       return res.status(403).json({ error: 'Access denied: Requires vendor role.' });
     }
     req.vendorId = decoded.vendorId;
+    // chargeCredit keys on userRole; without it a vendor-only route was never charged.
+    req.userRole = 'vendor';
     next();
   } catch (err) {
     return res.status(401).json({ error: 'Invalid or expired token.' });

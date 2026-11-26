@@ -219,10 +219,10 @@ const MODEL_PROMPTS = {
   'saree-4': 'https://gsriztjnocjwgqkaxhhz.supabase.co/storage/v1/object/public/tryon-fits/default models/44.jpeg',
   
   // LEHANGA models
-  'lehanga-1': 'https://gsriztjnocjwgqkaxhhz.supabase.co/storage/v1/object/public/tryon-fits/default models/lehanga/lehanga1.jpg',
-  'lehanga-2': 'https://gsriztjnocjwgqkaxhhz.supabase.co/storage/v1/object/public/tryon-fits/default models/lehanga/lehanga2.jpg',
-  'lehanga-3': 'https://gsriztjnocjwgqkaxhhz.supabase.co/storage/v1/object/public/tryon-fits/default models/lehanga/lehanga3.jpg',
-  'lehanga-4': 'https://gsriztjnocjwgqkaxhhz.supabase.co/storage/v1/object/public/tryon-fits/default models/lehanga/lehanga4.jpg',
+  'lehanga-1': 'https://gsriztjnocjwgqkaxhhz.supabase.co/storage/v1/object/public/tryon-fits/default models/lehanga/lehanga1_default.png',
+  'lehanga-2': 'https://gsriztjnocjwgqkaxhhz.supabase.co/storage/v1/object/public/tryon-fits/default models/lehanga/lehanga2_default.png',
+  'lehanga-3': 'https://gsriztjnocjwgqkaxhhz.supabase.co/storage/v1/object/public/tryon-fits/default models/lehanga/lehanga3_default.png',
+  'lehanga-4': 'https://gsriztjnocjwgqkaxhhz.supabase.co/storage/v1/object/public/tryon-fits/default models/lehanga/lehanga4_default.png',
   
   // ANARKALI models
   'anarkali-1': 'https://gsriztjnocjwgqkaxhhz.supabase.co/storage/v1/object/public/tryon-fits/default%20models/anarkali/ChatGPT%20Image%20Aug%2020,%202026,%2005_55_11%20PM.png',
