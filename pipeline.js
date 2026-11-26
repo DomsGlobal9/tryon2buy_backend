@@ -15,7 +15,7 @@
 const fs = require('fs');
 const sharp = require('sharp');
 const { uploadBase64ToSupabase } = require('./storage');
-const { getFullTryOnPrompt } = require('./prompts');
+const { getFullTryOnPrompt, getDupattaStyleId } = require('./prompts');
 
 // ── Config ───────────────────────────────────────────────────────────────────
 const GOOGLE_PROJECT_ID = process.env.GOOGLE_PROJECT_ID || '';
@@ -590,16 +590,12 @@ async function runTryOn(garmentPayload, humanImageUrl, category = 'SAREE', targe
     const personB64 = await imageUrlToBase64(humanImageUrl);
     
     let dupattaStyleB64 = null;
-    let dupattaStyleId = null;
-    if (dupattaStyleUrl) {
-      console.log('[Pipeline] Dupatta style reference detected — downloading...');
+    const dupattaStyleId = getDupattaStyleId(dupattaStyleUrl);
+    if (dupattaStyleId) {
+      console.log(`[Pipeline] Dupatta style ${dupattaStyleId} — downloading reference...`);
       dupattaStyleB64 = await imageUrlToBase64(dupattaStyleUrl);
-      
-      if (dupattaStyleUrl === 'https://gsriztjnocjwgqkaxhhz.supabase.co/storage/v1/object/public/tryon-fits/lehanga_duppatta1.jpg') {
-        dupattaStyleId = 'style_1';
-      } else if (dupattaStyleUrl === 'https://gsriztjnocjwgqkaxhhz.supabase.co/storage/v1/object/public/tryon-fits/lehangaduppatta2.jpg') {
-        dupattaStyleId = 'style_2';
-      }
+    } else if (dupattaStyleUrl) {
+      console.warn('[Pipeline] Ignoring a dupatta style that is not one of the offered styles.');
     }
     
     let resultB64;

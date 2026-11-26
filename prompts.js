@@ -331,7 +331,16 @@ function getCategoryPrompt(category) {
  */
 function getFullTryOnPrompt(category, hasBlouse, dupattaStyleId = null) {
   const isSaree = (!category || category.toUpperCase() === 'SAREE');
-  const categoryInstruction = getCategoryPrompt(category);
+  let categoryInstruction = getCategoryPrompt(category);
+  // A chosen dupatta style used to fight the category's "never invent a dupatta" rule: the
+  // lehenga upload has no dupatta photo, so whenever the full view didn't clearly show one the
+  // model got two opposite orders and often drew the lehenga without the chosen drape.
+  if (dupattaStyleId) {
+    categoryInstruction = categoryInstruction.replace(
+      /(\d\.\s*)?DUPATTA RULE \(CRITICAL\):[^\n]*/,
+      (_, num) => `${num || ''}DUPATTA (A DRAPE STYLE HAS BEEN CHOSEN): The customer MUST wear a dupatta, draped exactly as THE DUPATTA section below says. Take its colour, pattern and border from the dupatta in the Garment Reference. If the Garment Reference shows no dupatta, make one in the same colour, fabric and border as the lehenga skirt.`
+    );
+  }
   
   let blouseInstruction = '';
   if (isSaree) {
@@ -447,7 +456,23 @@ CRITICAL: You are strictly forbidden from generating extra limbs, extra hands, o
 Produce exactly one final photograph.`;
 }
 
+// The dupatta drape styles offered on the lehenga screens (TryonWorkspace, VendorUpload). Only
+// these are accepted: the server downloads the style picture, so it must not fetch any URL a
+// caller sends, and every accepted style has its own drape instructions above.
+const DUPATTA_STYLES = {
+  style_1: 'https://gsriztjnocjwgqkaxhhz.supabase.co/storage/v1/object/public/tryon-fits/lehanga_duppatta1.jpg',
+  style_2: 'https://gsriztjnocjwgqkaxhhz.supabase.co/storage/v1/object/public/tryon-fits/lehangaduppatta2.jpg',
+};
+
+/** 'style_1' | 'style_2' for an offered style picture, else null. */
+function getDupattaStyleId(url) {
+  if (!url) return null;
+  return Object.keys(DUPATTA_STYLES).find((id) => DUPATTA_STYLES[id] === url) || null;
+}
+
 module.exports = {
+  DUPATTA_STYLES,
+  getDupattaStyleId,
   getBackground,
   getBlouseModification,
   getNeckModification,

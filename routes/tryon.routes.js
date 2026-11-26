@@ -6,6 +6,7 @@ const {
   changeBackgroundWithGemini, 
   modifyOutfitWithGemini 
 } = require('../pipeline');
+const { getDupattaStyleId } = require('../prompts');
 const { authenticateVendor, authenticateCustomer, authenticateUser, optionalAuthenticateUser, JWT_SECRET } = require('../middleware/auth');
 const jwt = require('jsonwebtoken');
 const prisma = require('../lib/prisma');
@@ -225,7 +226,6 @@ router.post('/api/tryon/generate', optionalAuthenticateUser, async (req, res) =>
       mode = 'with_garment',
       garment_image_url,
       human_image_url,
-      category,
       garment_id,
       catalog_product_id,
       front_view_url,
@@ -243,16 +243,24 @@ router.post('/api/tryon/generate', optionalAuthenticateUser, async (req, res) =>
       return res.status(400).json({ error: 'mode must be "with_garment" or "without_garment".' });
     }
 
-    if (!ownerVendorId && req.body.parent_generation_id) {
-       const parentAsset = await prisma.asset.findUnique({
-         where: { id: req.body.parent_generation_id }
-       });
-       if (parentAsset && parentAsset.vendorId) {
+    const parentAsset = req.body.parent_generation_id
+      ? await prisma.asset.findUnique({ where: { id: req.body.parent_generation_id } })
+      : null;
+    if (!ownerVendorId && parentAsset) {
+       if (parentAsset.vendorId) {
          ownerVendorId = parentAsset.vendorId;
        }
     } else if (!ownerVendorId && req.body.vendorId) {
        ownerVendorId = req.body.vendorId;
     }
+
+    // A shopper's try-on of an existing look sends no category, and a missing category means saree
+    // rules -- so a lehenga was dressed with saree rules. The category comes from the look being
+    // tried on unless the caller sends one. The dupatta style picture is NOT inherited: the look's
+    // picture already shows the dupatta in that drape, and in a test (26 Nov) the style picture's
+    // own short-sleeved blouse leaked into a sleeveless look.
+    const category = req.body.category || parentAsset?.metadata?.category || undefined;
+    const dupattaStyleUrl = getDupattaStyleId(dupatta_style_url) ? dupatta_style_url : null;
 
     // --- CREDIT LIMIT LOGIC --- (shared with change-background and modify-outfit)
     const isCustomerTryon = !!req.body.parent_generation_id;
@@ -323,7 +331,8 @@ router.post('/api/tryon/generate', optionalAuthenticateUser, async (req, res) =>
           // lists phase-1 assets by it. See services/dock/dock.service.js for the full note.
           ...(dock_photo_id ? { dockPhotoId: String(dock_photo_id) } : {}),
           ...(garmentUrlsObj ? { garment_urls: garmentUrlsObj } : {}),
-          ...(front_view_url ? { front_view_url } : {})
+          ...(front_view_url ? { front_view_url } : {}),
+          ...(dupattaStyleUrl ? { dupattaStyleUrl } : {})
         },
       },
     });
@@ -347,7 +356,7 @@ router.post('/api/tryon/generate', optionalAuthenticateUser, async (req, res) =>
 
     let result;
     try {
-      result = await runTryOn(tryOnPayload, human_image_url, category, target_folder || 'results/tryon-results', false, applyWatermark, ownerVendorId, dupatta_style_url);
+      result = await runTryOn(tryOnPayload, human_image_url, category, target_folder || 'results/tryon-results', false, applyWatermark, ownerVendorId, dupattaStyleUrl);
     } catch (pipelineErr) {
       // If AI fails, update record to FAILED.
       // MERGED, not replaced. This used to assign a fresh object containing only the error,
@@ -1104,8 +1113,12 @@ router.post('/api/tryon/catalog/generate', authenticateVendor, async (req, res) 
       if (garment_image_url.startsWith('{')) parsedGarmentUrl = JSON.parse(garment_image_url);
     } catch (e) {}
 
+    // Category and dupatta style are kept so a shopper's later try-on of this look can inherit them.
     const asset = await prisma.asset.create({
-      data: { vendorId: req.vendorId, assetType: 'TRYON_RESULT', status: 'PROCESSING', imageUrl: '' }
+      data: {
+        vendorId: req.vendorId, assetType: 'TRYON_RESULT', status: 'PROCESSING', imageUrl: '',
+        metadata: { category, ...(getDupattaStyleId(dupatta_style_url) ? { dupattaStyleUrl: dupatta_style_url } : {}) },
+      }
     });
 
     try {
