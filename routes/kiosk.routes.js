@@ -214,13 +214,29 @@ router.post('/api/kiosk/session', signInLimiter, async (req, res) => {
 /** Still signed in? Asked every few minutes and on wake, so a sign-out from the portal lands quickly. */
 router.get('/api/kiosk/me', requireKiosk, (req, res) => res.json({ shop: shopView(req.kiosk) }));
 
+/**
+ * Has the shop's list changed? Inventory answers cheaply with a version string that changes at once
+ * for any new or changed piece, colour, stock, price, photo or filter value. The screen asks every
+ * few seconds while idle and reloads its list only when the version moves.
+ */
+router.get('/api/kiosk/catalogue/version', requireKiosk, async (req, res) => {
+  const r = await door.call('/tryon/catalogue/version', { clientId: req.kiosk.shopCode });
+  if (r.status !== 200) return res.status(r.status === 0 ? 503 : 502).json({ error: 'UPSTREAM' });
+  res.set('Cache-Control', 'no-store').json({ version: unwrap(r.body).version || null });
+});
+
 /** The shop's try-on-able pieces, from Inventory's door, for the signed-in kiosk's shop only. */
 router.get('/api/kiosk/catalogue', requireKiosk, async (req, res) => {
   const q = req.query || {};
-  const r = await door.call('/tryon/catalogue', {
-    clientId: req.kiosk.shopCode,
-    query: { dressType: q.dressType, colour: q.colour, page: q.page, pageSize: Math.min(Number(q.pageSize) || 24, 48) },
-  });
+  // Every filter Inventory offers (its facets) passes through by name, so a filter added in
+  // Inventory works here without a change. Plain short keys and values only.
+  const query = { page: q.page, pageSize: Math.min(Number(q.pageSize) || 24, 48) };
+  for (const [k, v] of Object.entries(q)) {
+    if (k === 'page' || k === 'pageSize' || !/^[a-zA-Z]{2,24}$/.test(k)) continue;
+    if (typeof v === 'string' && v.length <= 200) query[k] = v;
+  }
+  const r = await door.call('/tryon/catalogue', { clientId: req.kiosk.shopCode, query });
+  if (r.status === 400) return res.status(400).json({ error: 'BAD_FILTER', message: 'That filter did not work. Please choose again.' });
   if (r.status === 0) return res.status(503).json({ error: 'OFFLINE', message: 'The shop list could not be reached. Trying again shortly.' });
   if (r.status === 403) return res.status(403).json({ error: 'KIOSK_OFF', message: 'The kiosk is switched off for this shop. Please ask the staff.' });
   if (r.status !== 200) return res.status(502).json({ error: 'UPSTREAM', message: 'The shop list could not be loaded. Please ask the staff.' });
