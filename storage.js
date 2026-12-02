@@ -57,4 +57,9 @@ async function uploadBase64ToSupabase(base64Str, folder) {
   return uploadBufferToSupabase(buffer, folder, 'jpg');
 }
 
-module.exports = { uploadBufferToSupabase, uploadBufferToPath, uploadBase64ToSupabase, BUCKET };
+/** The public URL a file at this path will have (no network call). */
+function publicUrlFor(filePath) {
+  return supabase.storage.from(BUCKET).getPublicUrl(filePath).data.publicUrl;
+}
+
+module.exports = { uploadBufferToSupabase, uploadBufferToPath, uploadBase64ToSupabase, publicUrlFor, BUCKET };

@@ -33,6 +33,19 @@ async function processWatermark(resultB64, vendorId) {
   return await applyWatermarkToBase64(resultB64);
 }
 
+/** Whether this vendor's results get the watermark (guests always do). Never throws. */
+async function shouldWatermark(vendorId) {
+  if (!vendorId) return true;
+  try {
+    const config = await prisma.clientConfig.findUnique({ where: { vendorId }, select: { skipWatermark: true } });
+    return !(config && config.skipWatermark);
+  } catch (error) {
+    console.error(`[Watermark Manager Error] Failed to check config for vendor ${vendorId}: ${error.message}`);
+    return true;
+  }
+}
+
 module.exports = {
-  processWatermark
+  processWatermark,
+  shouldWatermark
 };

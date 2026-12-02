@@ -243,9 +243,25 @@ router.post('/api/tryon/generate', optionalAuthenticateUser, async (req, res) =>
       return res.status(400).json({ error: 'mode must be "with_garment" or "without_garment".' });
     }
 
-    const parentAsset = req.body.parent_generation_id
-      ? await prisma.asset.findUnique({ where: { id: req.body.parent_generation_id } })
-      : null;
+    // The credit and the look being tried on are looked up at the same time (both are DB round
+    // trips). The credit is settled first so a failed lookup still gives it back (see catch).
+    const isCustomerTryon = !!req.body.parent_generation_id;
+    const [parentLookup, chargeResult] = await Promise.allSettled([
+      req.body.parent_generation_id ? prisma.asset.findUnique({ where: { id: req.body.parent_generation_id } }) : null,
+      // --- CREDIT LIMIT LOGIC --- (shared with change-background and modify-outfit)
+      chargeCredit(req, isCustomerTryon
+        ? { bucket: 'userTryonCredits', outOfCreditsMessage: 'You have used your 10 free user-side try-ons. Please Contact Us.' }
+        : { bucket: 'drapeCredits', outOfCreditsMessage: 'You have used your 10 free drapes. Please Contact Us.' }),
+    ]);
+    if (chargeResult.status === 'rejected') throw chargeResult.reason;
+    if (!chargeResult.value.ok) {
+      const refused = chargeResult.value;
+      return res.status(refused.status).json(refused.body);
+    }
+    charge = chargeResult.value;
+    // --- END CREDIT LIMIT LOGIC ---
+    if (parentLookup.status === 'rejected') throw parentLookup.reason;
+    const parentAsset = parentLookup.value;
     // The shop a result belongs to comes from the signed-in vendor or the look being tried on,
     // never from the request body: a body vendorId let anyone post a picture into any shop's
     // public gallery, or skip the watermark by naming a shop that has it switched off.
@@ -264,17 +280,6 @@ router.post('/api/tryon/generate', optionalAuthenticateUser, async (req, res) =>
       || undefined;
     const dupattaStyleUrl = getDupattaStyleId(dupatta_style_url) ? dupatta_style_url : null;
 
-    // --- CREDIT LIMIT LOGIC --- (shared with change-background and modify-outfit)
-    const isCustomerTryon = !!req.body.parent_generation_id;
-    charge = await chargeCredit(req, isCustomerTryon
-      ? { bucket: 'userTryonCredits', outOfCreditsMessage: 'You have used your 10 free user-side try-ons. Please Contact Us.' }
-      : { bucket: 'drapeCredits', outOfCreditsMessage: 'You have used your 10 free drapes. Please Contact Us.' });
-    if (!charge.ok) {
-      const refused = charge;
-      charge = null;
-      return res.status(refused.status).json(refused.body);
-    }
-    // --- END CREDIT LIMIT LOGIC ---
 
     let primaryGarmentUrl = garment_image_url;
     let garmentUrlsObj = null;
@@ -294,6 +299,15 @@ router.post('/api/tryon/generate', optionalAuthenticateUser, async (req, res) =>
     // Determine phase based on parent_generation_id
     const parentGenId = req.body.parent_generation_id || null;
     const phase = parentGenId ? 2 : 1;
+
+    // Run virtual try-on pipeline -- started NOW, so the model is already working while the
+    // rows below are written (two DB round trips to Singapore used to come first).
+    const tryOnPayload = garmentUrlsObj || primaryGarmentUrl;
+    // Apply watermark ONLY if this is a Customer Try-On flow (Phase 2)
+    const isCustomerFlow = !!req.body.parent_generation_id || (target_folder && target_folder.includes('tryon-results'));
+    const applyWatermark = isCustomerFlow;
+    const pipelineRun = runTryOn(tryOnPayload, human_image_url, category, target_folder || 'results/tryon-results', false, applyWatermark, ownerVendorId, dupattaStyleUrl);
+    pipelineRun.catch(() => {}); // awaited below; this only stops an early DB failure leaving it unhandled
 
     // Create Asset record with status PROCESSING
     const asset = await prisma.asset.create({
@@ -351,16 +365,9 @@ router.post('/api/tryon/generate', optionalAuthenticateUser, async (req, res) =>
       });
     }
 
-    // Run virtual try-on pipeline
-    const tryOnPayload = garmentUrlsObj || primaryGarmentUrl;
-    
-    // Apply watermark ONLY if this is a Customer Try-On flow (Phase 2)
-    const isCustomerFlow = !!req.body.parent_generation_id || (target_folder && target_folder.includes('tryon-results'));
-    const applyWatermark = isCustomerFlow;
-
     let result;
     try {
-      result = await runTryOn(tryOnPayload, human_image_url, category, target_folder || 'results/tryon-results', false, applyWatermark, ownerVendorId, dupattaStyleUrl);
+      result = await pipelineRun;
     } catch (pipelineErr) {
       // If AI fails, update record to FAILED.
       // MERGED, not replaced. This used to assign a fresh object containing only the error,
@@ -394,6 +401,7 @@ router.post('/api/tryon/generate', optionalAuthenticateUser, async (req, res) =>
       front_view_url: front_view_url || null,
       result_image_url: result.resultImageUrl,
       is_mock: false,
+      timings_ms: { ...result.timings, total: Date.now() - startTime },
     });
 
     const latencyMs = Date.now() - startTime;
@@ -698,11 +706,9 @@ router.post('/api/tryon/change-background', optionalAuthenticateUser, async (req
   let ownerVendorId = req.userRole === 'vendor' ? req.vendorId : null;
   let charge = null;
   try {
-    if (!ownerVendorId && generationId) {
-      const parentAsset = await prisma.asset.findUnique({ where: { id: generationId } });
-      if (parentAsset && parentAsset.vendorId) {
-        ownerVendorId = parentAsset.vendorId;
-      }
+    const parentAsset = generationId ? await prisma.asset.findUnique({ where: { id: generationId } }) : null;
+    if (!ownerVendorId && parentAsset && parentAsset.vendorId) {
+      ownerVendorId = parentAsset.vendorId;
     }
 
     // --- CREDIT LIMIT LOGIC --- (shared; see services/credits)
@@ -718,62 +724,71 @@ router.post('/api/tryon/change-background', optionalAuthenticateUser, async (req
     // --- END CREDIT LIMIT LOGIC ---
 
     console.log(`[ChangeBackground] Starting for ${generationId || 'unknown'} → ${bg.name}`);
-    
-    // 1. Download source image (person) to base64 -- its clean twin when there is one (services/cleanCopy)
-    const { saveCleanTwin, editSourceFor } = require('../services/cleanCopy');
-    const imgResponse = await fetch(await editSourceFor(imageUrl));
-    if (!imgResponse.ok) throw new Error('Failed to download source image');
-    const personBase64 = Buffer.from(await imgResponse.arrayBuffer()).toString('base64');
+    const t0 = Date.now();
+    const { fetchEditSource } = require('../services/cleanCopy');
+    const { changeBackgroundWithGemini, finishResult, fetchImageBuffer } = require('../pipeline');
+    const { shouldWatermark } = require('../services/watermarkManager');
+    // The watermark setting is read while the picture is being made.
+    const watermark = shouldWatermark(ownerVendorId);
+    watermark.catch(() => {});
 
-    // 2. Download target background to base64 (resolved from prompts.js)
-    const bgResponse = await fetch(bg.imageUrl);
-    if (!bgResponse.ok) throw new Error('Failed to download target background image');
-    const targetBgBase64 = Buffer.from(await bgResponse.arrayBuffer()).toString('base64');
+    // 1. Source picture -- its clean twin when there is one (services/cleanCopy) -- and the background, at the same time
+    const [personBuffer, bgBuffer] = await Promise.all([fetchEditSource(imageUrl), fetchImageBuffer(bg.imageUrl)]);
+    const t1 = Date.now();
 
-    // 3. Call pipeline (prompt also resolved from prompts.js)
-    const { changeBackgroundWithGemini } = require('../pipeline');
-    let resultB64 = await changeBackgroundWithGemini(personBase64, targetBgBase64, bg.prompt);
-    const cleanB64 = resultB64;
+    // 2. Call pipeline (prompt resolved from prompts.js)
+    const resultB64 = await changeBackgroundWithGemini(personBuffer.toString('base64'), bgBuffer.toString('base64'), bg.prompt);
+    const t2 = Date.now();
 
-    const { processWatermark } = require('../services/watermarkManager');
-    resultB64 = await processWatermark(resultB64, ownerVendorId);
-
-    // 4. Upload to Supabase
-    const { uploadBase64ToSupabase } = require('../storage');
-    const newImageUrl = await uploadBase64ToSupabase(resultB64, 'results/background-swaps');
-    if (resultB64 !== cleanB64) await saveCleanTwin(newImageUrl, cleanB64);
-
-    // 5. Save Asset and AssetRelation for true Asset Lineage tracking
-    let newAsset = null;
-    if (generationId) {
-      const parentAsset = await prisma.asset.findUnique({ where: { id: generationId } });
-      if (parentAsset) {
-        newAsset = await prisma.asset.create({
-          data: {
-            vendorId: parentAsset.vendorId,
-            customerId: parentAsset.customerId,
-            garmentId: parentAsset.garmentId,
-            imageUrl: newImageUrl,
-            assetType: 'BG_SWAP_RESULT',
-            status: 'COMPLETED',
-            metadata: { backgroundId, originalSessionId: parentAsset.metadata?.originalSessionId || generationId }
-          }
-        });
-        await prisma.assetRelation.create({
-          data: {
-            parentAssetId: generationId,
-            childAssetId: newAsset.id,
-            action: 'BG_SWAP',
-            promptUsed: bg.prompt
-          }
-        });
+    // 3. Watermark + upload, and the records written at the same time: the file's name is chosen
+    //    first, so its URL is known before the upload ends. If the upload fails the records go.
+    const { publicUrlFor } = require('../storage');
+    const filePath = `results/background-swaps/${require('uuid').v4()}.jpg`;
+    const newImageUrl = publicUrlFor(filePath);
+    const writeRecords = async () => {
+      if (!parentAsset) return null;
+      const created = await prisma.asset.create({
+        data: {
+          vendorId: parentAsset.vendorId,
+          customerId: parentAsset.customerId,
+          garmentId: parentAsset.garmentId,
+          imageUrl: newImageUrl,
+          assetType: 'BG_SWAP_RESULT',
+          status: 'COMPLETED',
+          metadata: { backgroundId, originalSessionId: parentAsset.metadata?.originalSessionId || generationId }
+        }
+      });
+      await prisma.assetRelation.create({
+        data: {
+          parentAssetId: generationId,
+          childAssetId: created.id,
+          action: 'BG_SWAP',
+          promptUsed: bg.prompt
+        }
+      });
+      return created;
+    };
+    const [saved, recorded] = await Promise.allSettled([
+      finishResult(resultB64, { folder: 'results/background-swaps', watermark, filePath }),
+      writeRecords(),
+    ]);
+    if (saved.status === 'rejected') {
+      if (recorded.status === 'fulfilled' && recorded.value) {
+        await prisma.assetRelation.deleteMany({ where: { childAssetId: recorded.value.id } }).catch(() => {});
+        await prisma.asset.delete({ where: { id: recorded.value.id } }).catch(() => {});
       }
+      throw saved.reason;
     }
+    if (recorded.status === 'rejected') throw recorded.reason;
+    const newAsset = recorded.value;
+    const t3 = Date.now();
+    const timings = { inputs: t1 - t0, model: t2 - t1, saveAndRecords: t3 - t2, total: Date.now() - startTime };
+    console.log('[ChangeBackground] timings ms', JSON.stringify(timings));
 
     const latencyMs = Date.now() - startTime;
     reportUsageToGateway(ownerVendorId, 'POST', '/api/tryon/change-background', 200, latencyMs);
 
-    res.json({ success: true, url: newImageUrl, asset_id: newAsset?.id, generation_id: newAsset?.id });
+    res.json({ success: true, url: newImageUrl, asset_id: newAsset?.id, generation_id: newAsset?.id, timings_ms: timings });
   } catch (err) {
     console.error('[ChangeBackground] Error:', err.message);
     // Refund only if the caller got nothing; see the note in /generate.
@@ -806,11 +821,9 @@ router.post('/api/tryon/modify-outfit', optionalAuthenticateUser, async (req, re
   let ownerVendorId = req.userRole === 'vendor' ? req.vendorId : null;
   let charge = null;
   try {
-    if (!ownerVendorId && generationId) {
-      const parentAsset = await prisma.asset.findUnique({ where: { id: generationId } });
-      if (parentAsset && parentAsset.vendorId) {
-        ownerVendorId = parentAsset.vendorId;
-      }
+    const parentAsset = generationId ? await prisma.asset.findUnique({ where: { id: generationId } }) : null;
+    if (!ownerVendorId && parentAsset && parentAsset.vendorId) {
+      ownerVendorId = parentAsset.vendorId;
     }
 
     // --- CREDIT LIMIT LOGIC --- (shared; see services/credits)
@@ -826,57 +839,71 @@ router.post('/api/tryon/modify-outfit', optionalAuthenticateUser, async (req, re
     // --- END CREDIT LIMIT LOGIC ---
 
     console.log(`[ModifyOutfit] Starting for ${generationId || 'unknown'} → ${mod.name}`);
-    
-    // 1. Download source image to base64 -- its clean twin when there is one (services/cleanCopy)
-    const { saveCleanTwin, editSourceFor } = require('../services/cleanCopy');
-    const imgResponse = await fetch(await editSourceFor(imageUrl));
-    if (!imgResponse.ok) throw new Error('Failed to download source image');
-    const personBase64 = Buffer.from(await imgResponse.arrayBuffer()).toString('base64');
+    const t0 = Date.now();
+    const { fetchEditSource } = require('../services/cleanCopy');
+    const { modifyOutfitWithGemini, finishResult } = require('../pipeline');
+    const { shouldWatermark } = require('../services/watermarkManager');
+    // The watermark setting is read while the picture is being made.
+    const watermark = shouldWatermark(ownerVendorId);
+    watermark.catch(() => {});
+
+    // 1. Source picture -- its clean twin when there is one (services/cleanCopy)
+    const personBuffer = await fetchEditSource(imageUrl);
+    const t1 = Date.now();
 
     // 2. Call pipeline (prompt resolved from prompts.js)
-    const { modifyOutfitWithGemini } = require('../pipeline');
-    let resultB64 = await modifyOutfitWithGemini(personBase64, mod.prompt);
-    const cleanB64 = resultB64;
+    const resultB64 = await modifyOutfitWithGemini(personBuffer.toString('base64'), mod.prompt);
+    const t2 = Date.now();
 
-    const { processWatermark } = require('../services/watermarkManager');
-    resultB64 = await processWatermark(resultB64, ownerVendorId);
-
-    // 3. Upload to Supabase
-    const { uploadBase64ToSupabase } = require('../storage');
-    const newImageUrl = await uploadBase64ToSupabase(resultB64, 'results/outfit-edits');
-    if (resultB64 !== cleanB64) await saveCleanTwin(newImageUrl, cleanB64);
-
-    // 4. Save Asset and AssetRelation for true Asset Lineage tracking
-    let newAsset = null;
-    if (generationId) {
-      const parentAsset = await prisma.asset.findUnique({ where: { id: generationId } });
-      if (parentAsset) {
-        newAsset = await prisma.asset.create({
-          data: {
-            vendorId: parentAsset.vendorId,
-            customerId: parentAsset.customerId,
-            garmentId: parentAsset.garmentId,
-            imageUrl: newImageUrl,
-            assetType: 'OUTFIT_MOD_RESULT',
-            status: 'COMPLETED',
-            metadata: { modificationType, originalSessionId: parentAsset.metadata?.originalSessionId || generationId }
-          }
-        });
-        await prisma.assetRelation.create({
-          data: {
-            parentAssetId: generationId,
-            childAssetId: newAsset.id,
-            action: 'OUTFIT_MOD',
-            promptUsed: mod.prompt
-          }
-        });
+    // 3. Watermark + upload, and the records written at the same time: the file's name is chosen
+    //    first, so its URL is known before the upload ends. If the upload fails the records go.
+    const { publicUrlFor } = require('../storage');
+    const filePath = `results/outfit-edits/${require('uuid').v4()}.jpg`;
+    const newImageUrl = publicUrlFor(filePath);
+    const writeRecords = async () => {
+      if (!parentAsset) return null;
+      const created = await prisma.asset.create({
+        data: {
+          vendorId: parentAsset.vendorId,
+          customerId: parentAsset.customerId,
+          garmentId: parentAsset.garmentId,
+          imageUrl: newImageUrl,
+          assetType: 'OUTFIT_MOD_RESULT',
+          status: 'COMPLETED',
+          metadata: { modificationType, originalSessionId: parentAsset.metadata?.originalSessionId || generationId }
+        }
+      });
+      await prisma.assetRelation.create({
+        data: {
+          parentAssetId: generationId,
+          childAssetId: created.id,
+          action: 'OUTFIT_MOD',
+          promptUsed: mod.prompt
+        }
+      });
+      return created;
+    };
+    const [saved, recorded] = await Promise.allSettled([
+      finishResult(resultB64, { folder: 'results/outfit-edits', watermark, filePath }),
+      writeRecords(),
+    ]);
+    if (saved.status === 'rejected') {
+      if (recorded.status === 'fulfilled' && recorded.value) {
+        await prisma.assetRelation.deleteMany({ where: { childAssetId: recorded.value.id } }).catch(() => {});
+        await prisma.asset.delete({ where: { id: recorded.value.id } }).catch(() => {});
       }
+      throw saved.reason;
     }
+    if (recorded.status === 'rejected') throw recorded.reason;
+    const newAsset = recorded.value;
+    const t3 = Date.now();
+    const timings = { inputs: t1 - t0, model: t2 - t1, saveAndRecords: t3 - t2, total: Date.now() - startTime };
+    console.log('[ModifyOutfit] timings ms', JSON.stringify(timings));
 
     const latencyMs = Date.now() - startTime;
     reportUsageToGateway(ownerVendorId, 'POST', '/api/tryon/modify-outfit', 200, latencyMs);
 
-    res.json({ success: true, resultImageUrl: newImageUrl, asset_id: newAsset?.id, generation_id: newAsset?.id });
+    res.json({ success: true, resultImageUrl: newImageUrl, asset_id: newAsset?.id, generation_id: newAsset?.id, timings_ms: timings });
   } catch (err) {
     console.error('[ModifyOutfit] Error:', err.message);
     // Refund only if the caller got nothing; see the note in /generate.

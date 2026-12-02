@@ -55,4 +55,24 @@ async function editSourceFor(imageUrl) {
   }
 }
 
-module.exports = { saveCleanTwin, editSourceFor };
+/**
+ * The bytes an edit should start from: the clean twin when there is one, else the picture itself.
+ * One GET instead of a HEAD then a GET -- one round trip less before every edit.
+ */
+async function fetchEditSource(imageUrl) {
+  const twinPath = twinPathOf(imageUrl);
+  const get = async (url) => {
+    const r = await fetch(url, { signal: AbortSignal.timeout(30000) });
+    return r.ok ? Buffer.from(await r.arrayBuffer()) : null;
+  };
+  if (twinPath) {
+    const twinUrl = imageUrl.slice(0, imageUrl.indexOf(PUBLIC_MARKER) + PUBLIC_MARKER.length) + twinPath;
+    const twin = await get(twinUrl).catch(() => null);
+    if (twin) return twin;
+  }
+  const own = await get(imageUrl);
+  if (!own) throw new Error('Failed to download source image');
+  return own;
+}
+
+module.exports = { saveCleanTwin, editSourceFor, fetchEditSource, twinPathFor: twinPathOf };

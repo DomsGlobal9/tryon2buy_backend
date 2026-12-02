@@ -106,6 +106,70 @@ async function imageUrlToBase64(imageUrl) {
   return processed.toString('base64');
 }
 
+/** Download an image URL as raw bytes (no re-encode). */
+async function fetchImageBuffer(imageUrl, timeoutMs = 30000) {
+  const response = await fetch(imageUrl, { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(timeoutMs) });
+  if (!response.ok) throw new Error(`Image download failed: HTTP ${response.status}`);
+  return Buffer.from(await response.arrayBuffer());
+}
+
+/**
+ * SPEED_NOTE -- an image for an EDIT (background, sleeves, neck) is already our own 2K JPEG
+ * (quality 95, 4:4:4). It used to be decoded and re-encoded as PNG before going to Google: the
+ * same pixels in a file 4-6x larger, which only made the upload slower. A JPEG that is already
+ * within the size limit is now sent as it is -- bit-for-bit the same picture, so nothing about
+ * the person or the garment can change. Anything else is converted as before.
+ */
+async function imageForModel(buffer, maxDim = 2048) {
+  const meta = await sharp(buffer).metadata();
+  const isJpeg = meta.format === 'jpeg';
+  const fits = (meta.width || 0) <= maxDim && (meta.height || 0) <= maxDim;
+  const upright = !meta.orientation || meta.orientation === 1;
+  if (isJpeg && fits && upright) return { data: buffer.toString('base64'), mime: 'image/jpeg' };
+  const out = await sharp(buffer).rotate()
+    .resize(maxDim, maxDim, { fit: 'inside', withoutEnlargement: true })
+    .png() // PNG prevents the color shifting caused by JPEG compression
+    .toBuffer();
+  return { data: out.toString('base64'), mime: 'image/png' };
+}
+
+/**
+ * Turn the model's picture into the files we keep, as fast as the work allows.
+ *
+ * Google returns a PNG (several MB at 2K). It is encoded ONCE to JPEG 95 / 4:4:4 (see
+ * JPEG_NOTE), the watermark goes on that, and the watermarked file and its clean twin upload at
+ * the same time instead of one after the other. The twin's name only depends on the public
+ * file's path, so that path is chosen up front. `watermark` may be a promise (the vendor's
+ * watermark setting is looked up while the picture is still being made).
+ *
+ * @returns {Promise<{ url: string, cleanB64: string }>}
+ */
+async function finishResult(resultB64, { folder, watermark, filePath: chosenPath }) {
+  const { uploadBufferToPath, publicUrlFor } = require('./storage');
+  const { twinPathFor } = require('./services/cleanCopy');
+  const { v4: uuidv4 } = require('uuid');
+
+  const cleanJpeg = await sharp(Buffer.from(resultB64, 'base64'))
+    .jpeg({ quality: 95, chromaSubsampling: '4:4:4' }) // full colour detail -- see JPEG_NOTE
+    .toBuffer();
+  const cleanB64 = cleanJpeg.toString('base64');
+  const filePath = chosenPath || `${folder}/${uuidv4()}.jpg`;
+
+  if (!(await watermark)) {
+    const url = await uploadBufferToPath(cleanJpeg, filePath, 'jpg');
+    return { url, cleanB64 };
+  }
+
+  const markedB64 = await applyWatermarkToBase64(cleanB64);
+  const twinPath = markedB64 !== cleanB64 ? twinPathFor(publicUrlFor(filePath)) : null;
+  const [url] = await Promise.all([
+    uploadBufferToPath(Buffer.from(markedB64, 'base64'), filePath, 'jpg'),
+    // Background/blouse changes start from this, not from the watermarked picture. Never fails the request.
+    twinPath ? uploadBufferToPath(cleanJpeg, twinPath, 'jpg').catch((e) => console.warn('[CleanCopy] Could not keep the clean picture:', e.message)) : null,
+  ]);
+  return { url, cleanB64 };
+}
+
 /**
  * Processes an array of image URLs, vertically stitching them if there are multiple.
  * Returns a single 768x1024 base64 JPEG.
@@ -380,19 +444,41 @@ async function changeBackgroundWithGemini(personBase64, targetBgBase64, prompt) 
   const personBuffer = Buffer.from(personBase64, 'base64');
   const bgBuffer = Buffer.from(targetBgBase64, 'base64');
 
-  const resizeToPngBase64 = async (buf, maxDim = 2048) => {
-    const out = await sharp(buf)
-      .resize(maxDim, maxDim, { fit: 'inside', withoutEnlargement: true })
-      .png() // PNG prevents the color shifting caused by JPEG compression
-      .toBuffer();
-    return out.toString('base64');
-  };
-
-  const personB64ForGemini = await resizeToPngBase64(personBuffer);
-  const bgB64ForGemini = await resizeToPngBase64(bgBuffer);
+  // Same pixels as before, without the PNG round trip (see SPEED_NOTE).
+  const [personImg, bgImg] = await Promise.all([imageForModel(personBuffer), imageForModel(bgBuffer)]);
 
   // ── STEP 2: Ask Gemini to perform the extraction and composite ───────────
-  const fullPrompt = `
+  const fullPrompt = bgPromptV1(prompt);
+
+  const payload = {
+    contents: [
+      {
+        parts: [
+          { text: fullPrompt },
+          { text: "Image 1 (The Person to Extract):" },
+          { inline_data: { mime_type: personImg.mime, data: personImg.data } },
+          { text: "Image 2 (The Target Background):" },
+          { inline_data: { mime_type: bgImg.mime, data: bgImg.data } },
+        ],
+      },
+    ],
+    generationConfig: IMAGE_GENERATION_CONFIG,
+  };
+  return callImageModel(payload, 'Gemini Background Swap', 3);
+}
+
+/**
+ * The background prompt -- unchanged. Two rewrites were tried on 2 Dec on the same picture and
+ * judged on a face close-up; both are dropped:
+ *  - letting each scene's PLACEMENT decide the size: she was stood further back, re-drawn
+ *    smaller, and the face drifted (bindi lost, features softened);
+ *  - this text plus a "relight / contact shadow / grain / hair edges" section: better light on
+ *    the person, but lips, nose and brows came back smoother and re-drawn.
+ * The face matters more than the light, so this stays as it is. Re-test any change the same way
+ * (D:/downloads/tryon-quality) before keeping it.
+ */
+function bgPromptV1(prompt) {
+  return `
   ROLE: You are an expert AI photo compositor.
 
   TASK: 
@@ -411,85 +497,52 @@ async function changeBackgroundWithGemini(personBase64, targetBgBase64, prompt) 
   OUTPUT:
   Return ONLY ONE high-resolution image with the person perfectly extracted and placed on the new background at the exact requested size and position. Ensure maximum photorealistic sharpness.
   `;
-
-  const payload = {
-    contents: [
-      {
-        parts: [
-          { text: fullPrompt },
-          { text: "Image 1 (The Person to Extract):" },
-          {
-            inline_data: {
-              mime_type: "image/png",
-              data: personB64ForGemini,
-            },
-          },
-          { text: "Image 2 (The Target Background):" },
-          {
-            inline_data: {
-              mime_type: "image/png",
-              data: bgB64ForGemini,
-            },
-          },
-        ],
-      },
-    ],
-    generationConfig: IMAGE_GENERATION_CONFIG,
-  };
-
-  const MAX_RETRIES = 3;
-  for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-    console.log(`[Gemini Background Swap] Attempt ${attempt}/${MAX_RETRIES}...`);
-
-    const resp = await fetch(GEMINI_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': GEMINI_API_KEY
-      },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(180000),
-    });
-
-    if (resp.ok) {
-      const data = await resp.json();
-      const parts = data.candidates?.[0]?.content?.parts || [];
-      const img = parts.find(p => p.inline_data?.data || p.inlineData?.data);
-      if (img) {
-        const base64Data = img.inline_data?.data || img.inlineData?.data;
-        console.log('[Gemini Background Swap] ✅ Background change successful.');
-        return base64Data;
-      }
-      
-      // Log full response for debugging
-      const finishReason = data.candidates?.[0]?.finishReason || 'UNKNOWN';
-      const safetyRatings = JSON.stringify(data.candidates?.[0]?.safetyRatings || []);
-      console.log(`❌ NO IMAGE FOUND (attempt ${attempt}). Finish reason: ${finishReason}`);
-      console.log(`Safety ratings: ${safetyRatings}`);
-      console.log('Raw text parts:', parts.filter(p => p.text).map(p => p.text.substring(0, 200)));
-      
-      if (attempt < MAX_RETRIES) {
-        const wait = 2 ** attempt * 1000;
-        console.log(`Retrying in ${wait / 1000}s...`);
-        await new Promise((r) => setTimeout(r, wait));
-        continue;
-      }
-      throw new Error('Gemini returned no image data after all retries (Check terminal for details)');
-    }
-
-    if ([429, 500, 503, 504].includes(resp.status)) {
-      const wait = 2 ** attempt * 1000;
-      console.warn(`[Gemini Background Swap] HTTP ${resp.status} — retrying in ${wait / 1000}s`);
-      await new Promise((r) => setTimeout(r, wait));
-      continue;
-    }
-
-    const errText = await resp.text();
-    throw new Error(`Gemini error ${resp.status}: ${errText.slice(0, 300)}`);
-  }
-
-  throw new Error('Gemini failed after all retries.');
 }
+
+/**
+ * One call to the image model with retries. Network errors and empty answers are retried like
+ * 429/5xx (the background swap used to give up on the first dropped connection).
+ */
+async function callImageModel(payload, tag, maxRetries = 3) {
+  const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
+  if (!GEMINI_API_KEY) throw new Error('GEMINI_API_KEY not set in .env');
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    console.log(`[${tag}] Attempt ${attempt}/${maxRetries}...`);
+    try {
+      const resp = await fetch(GEMINI_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(180000),
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        const parts = data.candidates?.[0]?.content?.parts || [];
+        const img = parts.find(p => p.inline_data?.data || p.inlineData?.data);
+        if (img) {
+          console.log(`[${tag}] ✅ Done.`);
+          return img.inline_data?.data || img.inlineData?.data;
+        }
+        console.log(`❌ NO IMAGE FOUND (attempt ${attempt}). Finish reason: ${data.candidates?.[0]?.finishReason || 'UNKNOWN'}`);
+        console.log('Raw text parts:', parts.filter(p => p.text).map(p => p.text.substring(0, 200)));
+      } else if ([429, 500, 503, 504].includes(resp.status)) {
+        console.warn(`[${tag}] HTTP ${resp.status} (attempt ${attempt})`);
+      } else {
+        const errText = await resp.text();
+        throw Object.assign(new Error(`Gemini error ${resp.status}: ${errText.slice(0, 300)}`), { fatal: true });
+      }
+    } catch (err) {
+      if (err.fatal) throw err;
+      console.warn(`[${tag}] Request error (attempt ${attempt}): ${err.message}`);
+    }
+    if (attempt < maxRetries) {
+      const wait = 2 ** attempt * 1000 + Math.random() * 1000;
+      await new Promise((r) => setTimeout(r, wait));
+    }
+  }
+  throw new Error(`${tag} failed after all retries.`);
+}
+
 
 
 // ── Pipeline Entry Points ────────────────────────────────────────────────────
@@ -587,61 +640,51 @@ async function runTryOn(garmentPayload, humanImageUrl, category = 'SAREE', targe
       throw new Error('No garment image URLs found in payload.');
     }
 
-    const personB64 = await imageUrlToBase64(humanImageUrl);
-    
-    let dupattaStyleB64 = null;
+    if (!process.env.GEMINI_API_KEY) throw new Error('GEMINI_API_KEY not set in .env');
+    const t = { start: Date.now() };
+
     const dupattaStyleId = getDupattaStyleId(dupattaStyleUrl);
-    if (dupattaStyleId) {
-      console.log(`[Pipeline] Dupatta style ${dupattaStyleId} — downloading reference...`);
-      dupattaStyleB64 = await imageUrlToBase64(dupattaStyleUrl);
-    } else if (dupattaStyleUrl) {
+    if (!dupattaStyleId && dupattaStyleUrl) {
       console.warn('[Pipeline] Ignoring a dupatta style that is not one of the offered styles.');
     }
-    
-    let resultB64;
 
-    if (isSaree) {
-      console.log('[Pipeline] Category is SAREE. Routing to Vertex AI Try-On...');
-      const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-      if (!GEMINI_API_KEY) throw new Error('GEMINI_API_KEY not set in .env');
+    // The vendor's watermark setting is a DB read; it runs while the picture is being made.
+    const watermark = !skipUpload && applyWatermark
+      ? require('./services/watermarkManager').shouldWatermark(ownerVendorId)
+      : Promise.resolve(false);
+    watermark.catch(() => {});
 
-      const garmentB64 = await imageUrlToBase64(sareeUrl);
-      let blouseB64 = null;
-      if (blouseUrl) {
-        console.log('[Pipeline] Blouse image detected — downloading...');
-        blouseB64 = await imageUrlToBase64(blouseUrl);
-      }
-      resultB64 = await callGeminiTryOn(garmentB64, personB64, blouseB64, category, dupattaStyleB64, dupattaStyleId);
-    } else {
-      console.log(`[Pipeline] Category is ${category}. Routing to Vertex AI Try-On...`);
-      const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-      if (!GEMINI_API_KEY) throw new Error('GEMINI_API_KEY not set in .env');
-      
-      // For non-Saree, pass all uploaded garment pieces separately to Gemini for higher accuracy
-      const garmentB64s = await Promise.all(garmentUrls.map(url => imageUrlToBase64(url)));
-      
-      resultB64 = await callGeminiTryOn(garmentB64s, personB64, null, category, dupattaStyleB64, dupattaStyleId);
-    }
+    // Every input downloads at the same time (they used to go one after another). Each is
+    // prepared exactly as before -- same size, same encoding -- so the picture the model sees,
+    // and so the face it keeps, is unchanged. See SPEED_NOTE.
+    const [personB64, dupattaStyleB64, garmentB64s, blouseB64] = await Promise.all([
+      imageUrlToBase64(humanImageUrl),
+      dupattaStyleId ? imageUrlToBase64(dupattaStyleUrl) : null,
+      // Saree: the saree photo alone (blouse separate). Others: every uploaded piece, for accuracy.
+      Promise.all((isSaree ? [sareeUrl] : garmentUrls).map((url) => imageUrlToBase64(url))),
+      isSaree && blouseUrl ? imageUrlToBase64(blouseUrl) : null,
+    ]);
+    t.inputs = Date.now();
+
+    console.log(`[Pipeline] Category is ${category || 'SAREE'}. Calling the image model...`);
+    let resultB64 = await callGeminiTryOn(isSaree ? garmentB64s[0] : garmentB64s, personB64, blouseB64, category, dupattaStyleB64, dupattaStyleId);
+    t.model = Date.now();
 
     let resultImageUrl = null;
     if (!skipUpload) {
-      const cleanB64 = resultB64;
-      if (applyWatermark) {
-        // Process watermark (will skip if vendor has premium config)
-        const { processWatermark } = require('./services/watermarkManager');
-        resultB64 = await processWatermark(resultB64, ownerVendorId);
-      }
-
       console.log(`[Pipeline] Uploading try-on result to Supabase folder: ${targetFolder}...`);
-      resultImageUrl = await uploadBase64ToSupabase(resultB64, targetFolder);
-      // Background/blouse changes start from this, not from the watermarked picture.
-      if (resultB64 !== cleanB64) await require('./services/cleanCopy').saveCleanTwin(resultImageUrl, cleanB64);
+      const done = await finishResult(resultB64, { folder: targetFolder, watermark });
+      resultImageUrl = done.url;
+      resultB64 = done.cleanB64;
       console.log(`[Pipeline] ✅ Try-on result ready: ${resultImageUrl}`);
     } else {
       console.log(`[Pipeline] ✅ Try-on result ready: Base64 string generated (Supabase upload skipped)`);
     }
+    t.saved = Date.now();
+    const timings = { inputs: t.inputs - t.start, model: t.model - t.inputs, save: t.saved - t.model };
+    console.log('[Pipeline] timings ms', JSON.stringify(timings));
 
-    return { resultImageUrl, resultB64, is_mock: false };
+    return { resultImageUrl, resultB64, is_mock: false, timings };
   } catch (err) {
     console.error('[Pipeline] Try-on generation failed:', err.message);
     throw err;
@@ -655,20 +698,11 @@ async function runTryOn(garmentPayload, humanImageUrl, category = 'SAREE', targe
  * @returns {string} Base64 JPEG of the result
  */
 async function modifyOutfitWithGemini(personBase64, prompt) {
-  const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-  if (!GEMINI_API_KEY) throw new Error('GEMINI_API_KEY not set in .env');
-
-  const resizeToPngBase64 = async (base64Str, maxDim = 2048) => {
-    const inputBuffer = Buffer.from(base64Str, 'base64');
-    const outputBuffer = await sharp(inputBuffer)
-      .resize(maxDim, maxDim, { fit: 'inside', withoutEnlargement: true })
-      .png()
-      .toBuffer();
-    return outputBuffer.toString('base64');
-  };
+  if (!process.env.GEMINI_API_KEY) throw new Error('GEMINI_API_KEY not set in .env');
 
   console.log('[Gemini Outfit Modification] Pre-processing image...');
-  const personB64 = await resizeToPngBase64(personBase64);
+  // Same pixels as before, without the PNG round trip (see SPEED_NOTE).
+  const personImg = await imageForModel(Buffer.from(personBase64, 'base64'));
 
   const isNeckModification = prompt.toLowerCase().includes('neckline') || prompt.toLowerCase().includes('neck style');
   
@@ -722,72 +756,24 @@ async function modifyOutfitWithGemini(personBase64, prompt) {
   `;
   }
 
+  if (process.env.TRYON_EDIT_PROMPT !== 'v1') fullPrompt = fullPrompt.replace(/\n\s*OUTPUT\n/, `\n
+  FACE LOCK (added 2 Dec, on top of every rule above): the input photo is the identity reference. Keep the exact same face -- eyes, nose, lips, jawline, eyebrows, expression, makeup, skin tone, hairline and hair. Only the garment region named in the task may change.
+  \n  OUTPUT\n`);
+
   // No safetySettings (as in the working Dvyb_Web_New payload); only the shared size setting.
   const payload = {
     contents: [
       {
         parts: [
           { text: fullPrompt },
-          {
-            inline_data: {
-              mime_type: "image/png",
-              data: personB64,
-            },
-          },
+          { inline_data: { mime_type: personImg.mime, data: personImg.data } },
         ],
       },
     ],
     generationConfig: IMAGE_GENERATION_CONFIG,
   };
 
-  const MAX_RETRIES = 5;
-  for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-    console.log(`[Gemini Outfit Modification] Attempt ${attempt}/${MAX_RETRIES}...`);
-
-    try {
-      const resp = await fetch(GEMINI_URL, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': GEMINI_API_KEY
-        },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(180000),
-      });
-
-      if (resp.ok) {
-        const data = await resp.json();
-        const parts = data.candidates?.[0]?.content?.parts || [];
-        const img = parts.find(p => p.inline_data?.data || p.inlineData?.data);
-        if (img) {
-          console.log('[Gemini Outfit Modification] ✅ Modification successful.');
-          return img.inline_data?.data || img.inlineData?.data;
-        }
-        
-        const finishReason = data.candidates?.[0]?.finishReason || 'UNKNOWN';
-        const safetyRatings = JSON.stringify(data.candidates?.[0]?.safetyRatings || []);
-        console.log(`❌ NO IMAGE FOUND (attempt ${attempt}). Finish reason: ${finishReason}`);
-        console.log(`Safety ratings: ${safetyRatings}`);
-      } else if ([429, 500, 503, 504].includes(resp.status)) {
-        console.warn(`[Gemini] HTTP ${resp.status} (attempt ${attempt})`);
-      } else {
-        const errText = await resp.text();
-        throw new Error(`Gemini error ${resp.status}: ${errText.slice(0, 300)}`);
-      }
-    } catch (err) {
-      if (err.message.includes('Gemini error')) throw err;
-      console.warn(`[Gemini] Request error (attempt ${attempt}): ${err.message} | Cause: ${err.cause?.code || err.cause?.message || 'Unknown'}`);
-    }
-
-    if (attempt < MAX_RETRIES) {
-      const jitter = Math.random() * 1000;
-      const wait = 2 ** attempt * 1000 + jitter;
-      console.log(`Retrying in ${(wait / 1000).toFixed(1)}s...`);
-      await new Promise((r) => setTimeout(r, wait));
-    }
-  }
-
-  throw new Error('Gemini outfit modification failed after all retries.');
+  return callImageModel(payload, 'Gemini Outfit Modification', 5);
 }
 
 async function applyWatermarkToBase64(resultB64) {
@@ -830,6 +816,8 @@ async function applyWatermarkToBase64(resultB64) {
 }
 
 module.exports = {
+  finishResult,
+  fetchImageBuffer,
   generateFrontView,
   runTryOn,
   changeBackgroundWithGemini,
