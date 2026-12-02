@@ -31,6 +31,7 @@ model Vendor {
   assets              Asset[]
   products            Product[]
   clientConfig        ClientConfig?
+  kioskAccess         KioskAccess?
 
   @@map("tryon_vendors")
 }
@@ -120,6 +121,26 @@ model GuestLimit {
   updatedAt  DateTime @updatedAt @map("updated_at")
 
   @@map("tryon_guest_limits")
+}
+
+// ─── 6b. SHOP KIOSK ACCESS (Dec 2026) ───
+// One row per B2B client that has set up the shop-floor kiosk: which Inventory shop it shows, the
+// staff PIN (bcrypt, never stored plain), and a version number that, when bumped, signs out every
+// kiosk at once. Failed PIN tries lock that shop's kiosk sign-in for 10 minutes.
+model KioskAccess {
+  id            String    @id @default(uuid())
+  vendorId      String    @unique @map("vendor_id")
+  vendor        Vendor    @relation(fields: [vendorId], references: [id], onDelete: Cascade)
+  shopCode      String    @unique @map("shop_code")   // the Inventory shop code (clientId)
+  shopSlug      String?   @map("shop_slug")            // the online-shop name, when it differs
+  pinHash       String    @map("pin_hash")
+  tokenVersion  Int       @default(1) @map("token_version")
+  failedCount   Int       @default(0) @map("failed_count")
+  lockedUntil   DateTime? @map("locked_until")
+  createdAt     DateTime  @default(now()) @map("created_at")
+  updatedAt     DateTime  @updatedAt @map("updated_at")
+
+  @@map("tryon_kiosk_access")
 }
 
 // ─── 7. CLIENT CONFIGURATION (Business rules per vendor) ───
