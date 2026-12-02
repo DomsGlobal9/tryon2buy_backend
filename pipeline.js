@@ -842,21 +842,43 @@ async function applyWatermarkToBase64(resultB64) {
   try {
     // 2 Dec: the logo moved from a faint full-width band across the body (it covered the garment
     // the shopper came to see) to the TOP-RIGHT corner: 20% of the width, 3% margin, full
-    // opacity, on a soft white plate so the black lettering reads on dark scenes too.
+    // opacity, no plate. Its colour follows that corner: the black logo on a light corner, the
+    // white one (watermark-light.png, the site's footer logo, orange 2 kept) on a dark corner,
+    // and a faint soft shadow only when the corner is mid-tone, where neither stands out alone.
     const resultBuffer = Buffer.from(resultB64, 'base64');
     const { width: W = 768, height: H = 1024 } = await sharp(resultBuffer).metadata();
     const logoW = Math.round(W * 0.2);
-    const logo = await sharp(watermarkPath).resize({ width: logoW }).ensureAlpha().png().toBuffer({ resolveWithObject: true });
-    const logoH = logo.info.height;
-    const padX = Math.round(logoH * 0.45), padY = Math.round(logoH * 0.32);
-    const plateW = logoW + padX * 2, plateH = logoH + padY * 2;
     const margin = Math.round(W * 0.03);
-    const plate = Buffer.from(`<svg width="${plateW}" height="${plateH}" xmlns="http://www.w3.org/2000/svg">
-      <rect x="0" y="0" width="${plateW}" height="${plateH}" rx="${Math.round(plateH * 0.28)}" fill="#ffffff" fill-opacity="0.82"/></svg>`);
-    const badge = await sharp(plate).composite([{ input: logo.data, left: padX, top: padY }]).png().toBuffer();
+    const darkLogo = await sharp(watermarkPath).resize({ width: logoW }).ensureAlpha().png().toBuffer({ resolveWithObject: true });
+    const logoH = darkLogo.info.height;
+    const left = Math.max(0, W - margin - logoW), top = Math.min(margin, Math.max(0, H - logoH));
+
+    // brightness of exactly the area the logo will cover (Rec. 709 luma, 0..1)
+    const { channels } = await sharp(resultBuffer).extract({ left, top, width: logoW, height: logoH }).stats();
+    const luma = (0.2126 * channels[0].mean + 0.7152 * channels[1].mean + 0.0722 * channels[2].mean) / 255;
+    const useLight = luma < 0.5;
+    console.log(`[Pipeline] Watermark corner luma ${luma.toFixed(2)} -> ${useLight ? 'white' : 'black'} logo${Math.abs(luma - 0.5) < 0.15 ? ' + soft halo' : ''}`);
+    const logo = useLight
+      ? await sharp(require('path').resolve(__dirname, 'watermark-light.png')).resize({ width: logoW, height: logoH, fit: 'fill' }).ensureAlpha().png().toBuffer()
+      : darkLogo.data;
+
+    const layers = [];
+    if (Math.abs(luma - 0.5) < 0.15) {
+      // mid-tone corner: a very soft halo of the opposite tone, built from the logo's own shape
+      const blurPx = Math.max(2, Math.round(logoH * 0.08));
+      const tone = useLight ? 0 : 255;
+      const alpha = await sharp(logo).extractChannel(3).raw().toBuffer();
+      const rgba = Buffer.alloc(logoW * logoH * 4);
+      for (let i = 0; i < logoW * logoH; i++) { rgba[i * 4] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = tone; rgba[i * 4 + 3] = Math.round(alpha[i] * 0.45); }
+      const halo = await sharp(rgba, { raw: { width: logoW, height: logoH, channels: 4 } })
+        .extend({ top: blurPx * 2, bottom: blurPx * 2, left: blurPx * 2, right: blurPx * 2, background: { r: tone, g: tone, b: tone, alpha: 0 } })
+        .blur(blurPx).png().toBuffer();
+      layers.push({ input: halo, left: Math.max(0, left - blurPx * 2), top: Math.max(0, top - blurPx * 2) });
+    }
+    layers.push({ input: logo, left, top });
 
     const watermarkedBuffer = await sharp(resultBuffer)
-      .composite([{ input: badge, left: Math.max(0, W - margin - plateW), top: Math.min(margin, Math.max(0, H - plateH)) }])
+      .composite(layers)
       .jpeg({ quality: 95, chromaSubsampling: '4:4:4' }) // full colour detail -- see JPEG_NOTE
       .toBuffer();
 
