@@ -17,6 +17,7 @@ const { hasGoogleCredentials } = require('./pipeline');
 const authRoutes = require('./routes/auth');
 const tryonRoutes = require('./routes/tryon.routes');
 const dockRoutes = require('./routes/dock.routes');
+const kioskRoutes = require('./routes/kiosk.routes');
 // NOTE: externalRoutes is intentionally NOT imported here
 
 dotenv.config();
@@ -78,6 +79,9 @@ app.get('/api/tryon/health', (req, res) => {
 app.use('/', tryonRoutes);
 // The shop's photo dock. Signed-in accounts only, shared across their devices.
 app.use('/', dockRoutes);
+// The shop-floor kiosk: PIN sign-in, the shop's pieces via Inventory's door, try-ons, delete-my-photo.
+// Live runs THIS file (npm run start:internal), so a route only mounted in index.js never reaches it.
+app.use('/', kioskRoutes);
 
 // Global Error Handler to always return JSON (prevents HTML error pages)
 app.use((err, req, res, next) => {
