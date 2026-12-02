@@ -1,5 +1,6 @@
 /**
- * Background change WITHOUT redrawing the person (prototype, off unless TRYON_BG_COMPOSITE=1).
+ * Step 1 of the background change (default since 2 Dec; TRYON_BG_MODE=ai for the old one):
+ * the person is NOT redrawn. Step 2 is pipeline.harmonizeComposite, an AI light-only pass.
  *
  * The AI background change re-paints the whole picture, person included, and every repaint
  * risks the face. This puts the try-on result's OWN pixels on the new scene instead:
@@ -11,15 +12,18 @@
  *   5. optional gentle white-balance pull toward the scene (TRYON_BG_TONE, 0..0.5, default 0):
  *      0 keeps every pixel of the person, face included, identical to the try-on result.
  *
- * No AI call at all -- so it is also free and takes a couple of seconds, not 30.
+ * No AI call here: ~2s of CPU warm (segmentation on a 1024px copy, small model), inside withHeavySlot.
  */
 const sharp = require('sharp');
 
 let removeBackgroundFn = null;
 async function cutOut(buffer) {
   if (!removeBackgroundFn) removeBackgroundFn = require('@imgly/background-removal-node').removeBackground;
-  const blob = new Blob([buffer], { type: 'image/jpeg' });
-  const out = await removeBackgroundFn(blob, { model: 'medium', output: { format: 'image/png', type: 'foreground' } });
+  // the model works at ~1024px anyway: send it a 1024px copy (much faster decode/encode), small model;
+  // the light pass that follows cleans the edge, so the matte does not need the large model
+  const small = await sharp(buffer).resize({ height: 1024 }).jpeg({ quality: 92 }).toBuffer();
+  const blob = new Blob([small], { type: 'image/jpeg' });
+  const out = await removeBackgroundFn(blob, { model: process.env.TRYON_SEG_MODEL || 'small', output: { format: 'image/png', type: 'foreground' } });
   return Buffer.from(await out.arrayBuffer());
 }
 
@@ -95,6 +99,11 @@ async function meanColour(buffer) {
  * @returns {Promise<Buffer>} JPEG 95 4:4:4, same size as the try-on result
  */
 async function compositeOntoScene(tryOnJpeg, sceneBuf, opts = {}) {
+  return require('./heavySlot').withHeavySlot(() => compositeNow(tryOnJpeg, sceneBuf, opts));
+}
+
+async function compositeNow(tryOnJpeg, sceneBuf, opts) {
+  const t0 = Date.now();
   const tone = Math.max(0, Math.min(0.5, Number(opts.tone ?? process.env.TRYON_BG_TONE ?? 0)));
   // opts.place === false keeps the person exactly where and as large as in the try-on
   const meta = await sharp(tryOnJpeg).metadata();
@@ -102,6 +111,7 @@ async function compositeOntoScene(tryOnJpeg, sceneBuf, opts = {}) {
 
   // 1. the person, with the segmentation model's own soft alpha (hair strands included)
   const cut = await sharp(await cutOut(tryOnJpeg)).ensureAlpha().resize(W, H, { fit: 'fill' }).raw().toBuffer({ resolveWithObject: true });
+  const tCut = Date.now();
   const rgba = cut.data;
   const { box, n } = measure(rgba, W, H);
   if (!n || box.maxY < 0) throw new Error('No person found in the try-on picture.');
@@ -187,7 +197,9 @@ async function compositeOntoScene(tryOnJpeg, sceneBuf, opts = {}) {
       out[i * 3 + c] = Math.round(fg * a + bg * (1 - a));
     }
   }
-  return sharp(out, { raw: { width: W, height: H, channels: 3 } }).jpeg({ quality: 95, chromaSubsampling: '4:4:4' }).toBuffer();
+  const jpeg = await sharp(out, { raw: { width: W, height: H, channels: 3 } }).jpeg({ quality: 95, chromaSubsampling: '4:4:4' }).toBuffer();
+  console.log(`[Composite] cut-out ${tCut - t0}ms, total ${Date.now() - t0}ms`);
+  return jpeg;
 }
 
 module.exports = { compositeOntoScene };

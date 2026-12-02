@@ -741,12 +741,16 @@ router.post('/api/tryon/change-background', optionalAuthenticateUser, async (req
     const t1 = Date.now();
 
     // 2. Call pipeline (prompt resolved from prompts.js)
-    // TRYON_BG_COMPOSITE=1: put the try-on's own pixels on the scene locally instead of asking
-    // the AI to repaint the person (services/blendComposite). OFF: on a real photo (2 Dec) it kept
-    // the face exactly, but still looked pasted next to the AI's relit version.
-    const resultB64 = process.env.TRYON_BG_COMPOSITE === '1'
-      ? (await require('../services/blendComposite').compositeOntoScene(personBuffer, bgBuffer, { tone: 0.25 })).toString('base64')
-      : await changeBackgroundWithGemini(personBuffer.toString('base64'), bgBuffer.toString('base64'), bg.prompt);
+    // Default (2 Dec): the try-on's OWN person is cut out and placed on the scene locally
+    // (services/blendComposite), then the AI does a light-only pass (relight, shadows, edges).
+    // On a real shopper photo this kept her face -- features, bindi, skin texture -- where the old
+    // "AI repaints everything" change re-drew it, and it looked as natural. TRYON_BG_MODE=ai
+    // brings back the old single AI call.
+    const resultB64 = process.env.TRYON_BG_MODE === 'ai'
+      ? await changeBackgroundWithGemini(personBuffer.toString('base64'), bgBuffer.toString('base64'), bg.prompt)
+      : await require('../pipeline').harmonizeComposite(
+        (await require('../services/blendComposite').compositeOntoScene(personBuffer, bgBuffer, { tone: 0.25 })).toString('base64'),
+        bg.prompt);
     const t2 = Date.now();
 
     // 3. Watermark + upload, and the records written at the same time: the file's name is chosen

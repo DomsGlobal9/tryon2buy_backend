@@ -519,6 +519,45 @@ function bgPromptV1(prompt) {
 }
 
 /**
+ * Light-only pass over a LOCAL composite (services/blendComposite has already put the try-on's
+ * own pixels on the scene). The AI only makes the light, shadows and cut-out edges believable;
+ * the prompt forbids touching the face. Judged on a real shopper photo (2 Dec, saree + lehenga):
+ * features, bindi and skin texture came through relit, with no seam. (A face re-paste after this
+ * pass was tried and dropped: an oval paste left a visible seam on the cheek.)
+ */
+async function harmonizeComposite(compositeB64, scenePrompt) {
+  const text = `
+  ROLE: You are a photo retoucher finishing a composite.
+
+  IMAGE: a person has been cut out of one photo and placed onto a new background. The placement,
+  pose, size and framing are FINAL.
+
+  ONLY ADJUST LIGHT AND EDGES:
+  - Relight the person to match the scene: the same light direction, warmth and softness, matching
+    shadow side and a subtle rim where the scene is bright behind them.
+  - Ground them: a soft contact shadow under the feet and hem, and a cast shadow in the same
+    direction as the scene's other shadows.
+  - Clean the cut-out edge: no halo, outline or leftover pixels of the old room around the hair,
+    arms or fabric. Where the background shows through a gap INSIDE the garment (between folds of
+    a pallu or dupatta), fill it with the same garment fabric.
+  - Match black level, contrast and fine grain across the whole picture.
+
+  DO NOT CHANGE: the face, eyes, nose, lips, eyebrows, bindi, makeup, skin texture, hair style,
+  hands, jewellery, or the garment's colours, pattern, border and drape. Do not move, resize,
+  re-pose or re-draw the person. Do not change the framing or the background scene.
+
+  SCENE (for the light only): ${scenePrompt}
+
+  OUTPUT: one photorealistic image, same size and framing as the input.
+  `;
+  const payload = {
+    contents: [{ parts: [{ text }, { inline_data: { mime_type: 'image/jpeg', data: compositeB64 } }] }],
+    generationConfig: IMAGE_GENERATION_CONFIG,
+  };
+  return callImageModel(payload, 'Gemini Harmonize', 3);
+}
+
+/**
  * One call to the image model with retries. Network errors and empty answers are retried like
  * 429/5xx (the background swap used to give up on the first dropped connection).
  */
@@ -801,30 +840,23 @@ async function applyWatermarkToBase64(resultB64) {
   const watermarkPath = require('path').resolve(__dirname, 'watermark.png');
   
   try {
+    // 2 Dec: the logo moved from a faint full-width band across the body (it covered the garment
+    // the shopper came to see) to the TOP-RIGHT corner: 20% of the width, 3% margin, full
+    // opacity, on a soft white plate so the black lettering reads on dark scenes too.
     const resultBuffer = Buffer.from(resultB64, 'base64');
-    const meta = await sharp(resultBuffer).metadata();
-    const watermarkWidth = meta.width || 768; // Dynamically match full image width
-
-    const watermark = await sharp(watermarkPath)
-      .resize({ width: watermarkWidth }) 
-      .ensureAlpha()
-      .composite([
-        {
-          input: Buffer.from([255, 255, 255, 64]), // Lowered to ~25% opacity
-          raw: { width: 1, height: 1, channels: 4 },
-          tile: true,
-          blend: 'dest-in'
-        }
-      ])
-      .toBuffer();
+    const { width: W = 768, height: H = 1024 } = await sharp(resultBuffer).metadata();
+    const logoW = Math.round(W * 0.2);
+    const logo = await sharp(watermarkPath).resize({ width: logoW }).ensureAlpha().png().toBuffer({ resolveWithObject: true });
+    const logoH = logo.info.height;
+    const padX = Math.round(logoH * 0.45), padY = Math.round(logoH * 0.32);
+    const plateW = logoW + padX * 2, plateH = logoH + padY * 2;
+    const margin = Math.round(W * 0.03);
+    const plate = Buffer.from(`<svg width="${plateW}" height="${plateH}" xmlns="http://www.w3.org/2000/svg">
+      <rect x="0" y="0" width="${plateW}" height="${plateH}" rx="${Math.round(plateH * 0.28)}" fill="#ffffff" fill-opacity="0.82"/></svg>`);
+    const badge = await sharp(plate).composite([{ input: logo.data, left: padX, top: padY }]).png().toBuffer();
 
     const watermarkedBuffer = await sharp(resultBuffer)
-      .composite([
-        {
-          input: watermark,
-          gravity: 'center',
-        }
-      ])
+      .composite([{ input: badge, left: Math.max(0, W - margin - plateW), top: Math.min(margin, Math.max(0, H - plateH)) }])
       .jpeg({ quality: 95, chromaSubsampling: '4:4:4' }) // full colour detail -- see JPEG_NOTE
       .toBuffer();
 
@@ -836,6 +868,7 @@ async function applyWatermarkToBase64(resultB64) {
 }
 
 module.exports = {
+  harmonizeComposite,
   finishResult,
   fetchImageBuffer,
   generateFrontView,

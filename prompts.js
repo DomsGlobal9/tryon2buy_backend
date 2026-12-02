@@ -100,10 +100,16 @@ const BLOUSE_MODIFICATION_PROMPTS = {
   'full-sleeve': {
     name: 'Full Sleeve',
     imageUrl: '/assets/blouse/full_sleeve.png',
-    prompt: `Redesign the garment to a Full Sleeve style.
-- Extend the sleeve fabric completely down the length of the lower extension to the wrist line.
-- Create a clean, smooth, tailored garment edge at the bottom.
-- Maintain the exact same coverage for the main bodice.`
+    // 2 Dec: the old wording ("extend ... the length of the lower extension") left short sleeves
+    // short on a real shopper photo: "lower extension" means nothing to the model, and the
+    // surrounding "keep every pixel identical" rules won. This names the body parts, says the
+    // change is meant to be large and visible, and says what stays (hands, jewellery, face).
+    prompt: `Make the BLOUSE SLEEVES FULL LENGTH. This is a large, clearly visible change.
+- Each sleeve must run from the shoulder all the way down the arm, over the elbow and the whole forearm, ending at the wrist bone. No bare skin may remain between the shoulder and the wrist.
+- Use the blouse's own fabric: the same colour, weave, sheen and motifs as the existing sleeve, continued naturally; repeat the sleeve's existing border at the new wrist edge if it has one.
+- Follow each arm's real pose and bend: where the arms are bent or the hands are clasped, the sleeve wraps the forearm with natural folds at the elbow.
+- The hands, fingers, rings, bangles and watch stay exactly as they are, just below the new sleeve edge.
+- The bodice, neckline, the saree or dupatta draped over the shoulder, and everything else stay unchanged.`
   },
   'sleeveless': {
     name: 'Sleeveless',
