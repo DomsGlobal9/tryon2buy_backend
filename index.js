@@ -11,6 +11,7 @@ const authRoutes = require('./routes/auth');
 const tryonRoutes = require('./routes/tryon.routes');
 const dockRoutes = require('./routes/dock.routes');
 const externalRoutes = require('./routes/external.routes');
+const kioskRoutes = require('./routes/kiosk.routes');
 
 dotenv.config();
 
@@ -62,6 +63,8 @@ app.use('/', tryonRoutes);
 // The shop's photo dock. Signed-in accounts only, shared across their devices.
 app.use('/', dockRoutes);
 app.use('/', externalRoutes);
+// The shop-floor kiosk: removes a shopper's uploaded selfie when they ask, or when the kiosk resets.
+app.use('/', kioskRoutes);
 
 // Global Error Handler to always return JSON (prevents HTML error pages)
 app.use((err, req, res, next) => {
