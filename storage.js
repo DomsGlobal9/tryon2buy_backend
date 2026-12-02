@@ -62,4 +62,23 @@ function publicUrlFor(filePath) {
   return supabase.storage.from(BUCKET).getPublicUrl(filePath).data.publicUrl;
 }
 
-module.exports = { uploadBufferToSupabase, uploadBufferToPath, uploadBase64ToSupabase, publicUrlFor, BUCKET };
+/**
+ * True only for a public file in OUR storage: https, our Supabase host, the public-object path.
+ *
+ * Background change and outfit edit download the picture they are given. They used to accept
+ * any URL, so anyone could make the server fetch an address of their choosing (an internal
+ * service, a cloud metadata endpoint) and then pay to send whatever came back to the AI.
+ * Every picture the app edits is one we stored, so nothing legitimate is turned away.
+ */
+function isOwnStorageUrl(url) {
+  try {
+    const u = new URL(String(url));
+    const own = new URL(process.env.SUPABASE_URL);
+    return u.protocol === 'https:' && u.hostname === own.hostname && !u.username && !u.password
+      && (!u.port || u.port === '443') && u.pathname.startsWith('/storage/v1/object/public/');
+  } catch {
+    return false;
+  }
+}
+
+module.exports = { uploadBufferToSupabase, uploadBufferToPath, uploadBase64ToSupabase, publicUrlFor, isOwnStorageUrl, BUCKET };

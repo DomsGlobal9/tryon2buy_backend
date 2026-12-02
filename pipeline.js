@@ -44,6 +44,22 @@ const IMAGE_SIZE = process.env.TRYON_IMAGE_SIZE || '2K';
 const GEMINI_URL = `https://generativelanguage.googleapis.com/v1beta/models/${IMAGE_MODEL}:generateContent`;
 const IMAGE_GENERATION_CONFIG = { responseModalities: ['TEXT', 'IMAGE'], imageConfig: { imageSize: IMAGE_SIZE } };
 
+/**
+ * NATURAL_FACE (2 Dec) -- an ADDED instruction, on top of every existing face rule, never in
+ * place of one. Shop owners said results "look too AI": the shopper came back with lipstick,
+ * darker brows, a bindi and smoothed, glowing skin they never had.
+ *
+ * Judged on a real shopper photo (2 Dec, face close-ups, same inputs):
+ *  - try-on: ON. Without it her own small white bindi came back as a dark ringed bindi (saree)
+ *    and a crescent (lehenga); with it, the same small dot as in her photo; garment, makeup and
+ *    skin texture otherwise unchanged. Switch off with TRYON_NATURAL_FACE=0.
+ *  - background / sleeve / neck: OFF. It did not help there (the sleeve edit changed the bindi
+ *    either way; the background stood her further back). TRYON_NATURAL_FACE_EDITS=1 to try it.
+ */
+const NATURAL_FACE_LINE = "NATURAL FACE: keep the person's own face exactly as in the photo -- the same makeup level (add none: no lipstick, no eyeliner, no darker or thicker eyebrows, no bindi or forehead mark unless it is already there), the same real skin texture with its pores and natural unevenness, the same skin tone. No smoothing, no beautifying, no glow or highlight, no retouching of the face in any way.";
+const naturalFaceOn = () => process.env.TRYON_NATURAL_FACE !== '0';
+const naturalFaceEditsOn = () => process.env.TRYON_NATURAL_FACE_EDITS === '1';
+
 // Mock result URLs for when AI credentials are unavailable
 const MOCK_RESULTS = {
   front_view: 'https://images.unsplash.com/photo-1610030469983-98e550d6193c?auto=format&fit=crop&w=768&h=1024&q=80',
@@ -367,6 +383,7 @@ async function callGeminiTryOn(garmentB64, personB64, blouseB64 = null, category
     { text: "CUSTOMER PHOTO — dress exactly one person as Rule #0 describes (in a group photo, the most prominent woman); preserve every person's exact identity, skin tone, hands, body, hair, pose, and the environment, and leave everyone else's clothes untouched:" },
     { inline_data: { mime_type: "image/png", data: personProcessed } }
   );
+  if (naturalFaceOn()) parts.push({ text: NATURAL_FACE_LINE });
 
   const payload = {
     contents: [{ parts }],
@@ -448,7 +465,9 @@ async function changeBackgroundWithGemini(personBase64, targetBgBase64, prompt) 
   const [personImg, bgImg] = await Promise.all([imageForModel(personBuffer), imageForModel(bgBuffer)]);
 
   // ── STEP 2: Ask Gemini to perform the extraction and composite ───────────
-  const fullPrompt = bgPromptV1(prompt);
+  const fullPrompt = naturalFaceEditsOn()
+    ? bgPromptV1(prompt).replace('\n  BACKGROUND DETAILS:', `\n  ${NATURAL_FACE_LINE}\n\n  BACKGROUND DETAILS:`)
+    : bgPromptV1(prompt);
 
   const payload = {
     contents: [
@@ -758,6 +777,7 @@ async function modifyOutfitWithGemini(personBase64, prompt) {
 
   if (process.env.TRYON_EDIT_PROMPT !== 'v1') fullPrompt = fullPrompt.replace(/\n\s*OUTPUT\n/, `\n
   FACE LOCK (added 2 Dec, on top of every rule above): the input photo is the identity reference. Keep the exact same face -- eyes, nose, lips, jawline, eyebrows, expression, makeup, skin tone, hairline and hair. Only the garment region named in the task may change.
+  ${naturalFaceEditsOn() ? NATURAL_FACE_LINE : ''}
   \n  OUTPUT\n`);
 
   // No safetySettings (as in the working Dvyb_Web_New payload); only the shared size setting.
