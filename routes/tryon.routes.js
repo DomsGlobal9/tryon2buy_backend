@@ -148,12 +148,19 @@ router.get('/api/tryon/thumb', async (req, res) => {
 //    Returns: { garment_id, front_view_url, is_mock }
 // ─────────────────────────────────────────────────────────────────────────────
 router.post('/api/tryon/generate-front-view', authenticateVendor, async (req, res) => {
+  // Runs the image model, so it costs a drape credit like every other generation (it used to be
+  // free and unlimited for any signed-in account). Given back if the model fails.
+  let charge = null;
   try {
     const { garment_image_url, category } = req.body;
 
     if (!garment_image_url) {
       return res.status(400).json({ error: 'garment_image_url is required.' });
     }
+
+    const charged = await chargeCredit(req, { bucket: 'drapeCredits', outOfCreditsMessage: 'You have used your 10 free drapes. Please Contact Us.' });
+    if (!charged.ok) return res.status(charged.status).json(charged.body);
+    charge = charged;
 
     // Create Garment record with status PROCESSING
     const garment = await prisma.garment.create({
@@ -197,6 +204,7 @@ router.post('/api/tryon/generate-front-view', authenticateVendor, async (req, re
       is_mock: false,
     });
   } catch (err) {
+    if (charge) await charge.refund();
     console.error('[GenerateFrontView] Error:', err.message);
     res.status(500).json({ error: 'Something went wrong. Please try again.' });
   }
