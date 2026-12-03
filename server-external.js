@@ -22,6 +22,7 @@ const externalRoutes = require('./routes/external.routes');
 dotenv.config();
 
 const app = express();
+app.disable('x-powered-by');
 app.set('trust proxy', 1);
 const PORT = process.env.EXTERNAL_PORT || process.env.PORT || 4001;
 
@@ -58,13 +59,7 @@ app.get('/api/external/health', (req, res) => {
 app.use('/', externalRoutes);
 
 // Global Error Handler to always return JSON (prevents HTML error pages)
-app.use((err, req, res, next) => {
-  console.error('Global Error Handler caught:', err);
-  res.status(500).json({ 
-    error: err.message || 'Internal Server Error',
-    stack: process.env.NODE_ENV === 'development' ? err.stack : undefined
-  });
-});
+app.use(require('./lib/errorHandler'));
 
 // ── Start Server ─────────────────────────────────────────────────────────────
 app.listen(PORT, () => {

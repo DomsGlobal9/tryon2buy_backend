@@ -25,6 +25,14 @@ async function uploadBufferToSupabase(buffer, folder, ext = 'jpg') {
   return uploadBufferToPath(buffer, `${folder}/${uuidv4()}.${ext}`, ext);
 }
 
+/**
+ * People's own photos (human-images: selfies, the kiosk shopper, a garment held up to the kiosk) are
+ * never kept by the Cloudflare cache in front of storage. With the default (max-age=3600) a photo
+ * removed by "Delete my photos" stayed reachable from the cache for up to an hour (seen live 3 Dec).
+ * Everything else keeps the default hour, which is what makes catalogues and results fast.
+ */
+const cacheFor = (filePath) => (/^human-images\//.test(filePath) ? '0' : '3600');
+
 /** Upload to an exact path (overwriting), for files whose name must be predictable. */
 async function uploadBufferToPath(buffer, filePath, ext = 'jpg') {
   const { data, error } = await supabase.storage
@@ -32,6 +40,7 @@ async function uploadBufferToPath(buffer, filePath, ext = 'jpg') {
     .upload(filePath, buffer, {
       contentType: ext === 'png' ? 'image/png' : 'image/jpeg',
       upsert: true,
+      cacheControl: cacheFor(filePath),
     });
 
   if (error) {
