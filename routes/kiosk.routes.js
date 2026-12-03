@@ -278,6 +278,51 @@ async function findGarment(shopCode, productCode, variant) {
   return { item: null };
 }
 
+/**
+ * "Try your own garment" (Dec 2026): the shopper holds up a garment that is not on the rail. Its photo
+ * is uploaded exactly like the shopper's selfie (human-images/<uuid>.jpg), so it is deleted with it
+ * ("Delete my photos now", walk-away, the 24-hour clean-up) and never reaches the shop's catalogue.
+ * Inventory switches it on per shop and counts it once per requestId as kind "own".
+ */
+async function ownGarment(req, res, { shop, requestId, humanImageUrl }) {
+  const garmentUrl = String(req.body?.garmentImageUrl || '');
+  const asked = String(req.body?.category || 'SAREE').toUpperCase();
+  const category = CATEGORIES.has(asked) ? asked : 'SAREE';
+  if (!selfiePath(humanImageUrl)) return res.status(400).json({ error: 'BAD_PHOTO', message: 'Please take the photo again.' });
+  if (!selfiePath(garmentUrl) || garmentUrl === humanImageUrl) return res.status(400).json({ error: 'BAD_GARMENT', message: 'Please photograph the garment again.' });
+
+  const seen = jobs.get(requestId);
+  if (seen) {
+    if (seen.shop !== shop) return res.status(404).json({ error: 'NOT_FOUND' });
+    if (seen.status === 'done') return res.json({ requestId, resultImageUrl: seen.url });
+    if (seen.status === 'working') return res.status(202).json({ requestId, working: true });
+  }
+
+  const check = await door.call('/tryon/usage/check', { method: 'POST', clientId: shop, body: { kind: 'own' } });
+  if (check.status === 0) return res.status(503).json({ error: 'OFFLINE', message: 'The shop could not be reached. Trying again shortly.' });
+  if (check.status === 403 && check.body?.error === 'LIMIT') return res.status(429).json({ error: 'RESTING', message: 'Try-ons are resting for now. Please ask the staff.' });
+  if (check.status === 403 && check.body?.error === 'OWN_OFF') return res.status(403).json({ error: 'OWN_OFF', message: 'Trying your own garment is switched off here. Please ask the staff.' });
+  if (check.status === 403) return res.status(403).json({ error: 'KIOSK_OFF', message: 'The kiosk is switched off for this shop. Please ask the staff.' });
+  if (check.status !== 200) return res.status(502).json({ error: 'UPSTREAM', message: 'That did not work. Please try again.' });
+
+  jobs.set(requestId, { shop, status: 'working', at: Date.now() });
+  try {
+    const result = await runTryOn(garmentUrl, humanImageUrl, category, 'results/kiosk', false, true, req.kiosk.vendorId, null);
+    if (!result?.resultImageUrl) throw new Error('no result');
+    jobs.set(requestId, { shop, status: 'done', url: result.resultImageUrl, at: Date.now() });
+    door.call('/tryon/usage', { method: 'POST', clientId: shop, body: { requestId, kind: 'own' } })
+      .then(r => { if (r.status !== 200) console.error('[kiosk] own-garment usage not recorded', requestId, r.status); });
+    res.json({ requestId, resultImageUrl: result.resultImageUrl });
+  } catch (err) {
+    console.error('[kiosk] own-garment try-on failed:', err.message);
+    jobs.delete(requestId);
+    if (/download failed/i.test(err.message) && /HTTP 4\d\d/.test(err.message)) {
+      return res.status(400).json({ error: 'BAD_PHOTO', message: 'Please take the photos again.' });
+    }
+    res.status(500).json({ error: 'FAILED', message: 'That one did not work. Tap to try it again.' });
+  }
+}
+
 router.post('/api/kiosk/generate', requireKiosk, perShop, async (req, res) => {
   const shop = req.kiosk.shopCode;
   const requestId = String(req.body?.requestId || '');
@@ -285,6 +330,7 @@ router.post('/api/kiosk/generate', requireKiosk, perShop, async (req, res) => {
   const variant = req.body?.variant ? String(req.body.variant) : null;
   const humanImageUrl = String(req.body?.humanImageUrl || '');
   if (!UUID.test(requestId)) return res.status(400).json({ error: 'BAD', message: 'Please try that again.' });
+  if (req.body?.kind === 'own') return ownGarment(req, res, { shop, requestId, humanImageUrl });
   if (!productCode) return res.status(400).json({ error: 'BAD', message: 'Choose a piece first.' });
   if (!selfiePath(humanImageUrl)) return res.status(400).json({ error: 'BAD_PHOTO', message: 'Please take the photo again.' });
 
@@ -392,3 +438,4 @@ router.post('/api/kiosk/forget', forgetLimiter, async (req, res) => {
 
 module.exports = router;
 module.exports.selfiePath = selfiePath;
+module.exports.ownGarment = ownGarment; // for the route tests
