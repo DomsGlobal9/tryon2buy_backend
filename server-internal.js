@@ -89,10 +89,11 @@ app.use('/', kioskRoutes);
 app.use(require('./lib/errorHandler'));
 
 // ── Start Server ─────────────────────────────────────────────────────────────
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log('\n🧵 Try-On INTERNAL Service listening on port ' + PORT);
   console.log(`   Health: http://localhost:${PORT}/api/tryon/health`);
   console.log(`   Google credentials: ${hasGoogleCredentials() ? '✅ Found' : '❌ MISSING'}`);
   console.log(`   Supabase: ${process.env.SUPABASE_URL ? '✅ Configured' : '❌ MISSING'}`);
   console.log(`   Mode: INTERNAL (website only — no external API routes loaded)`);
 });
+require('./lib/gracefulShutdown').install(server, 'internal');

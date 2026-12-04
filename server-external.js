@@ -63,10 +63,11 @@ app.use('/', externalRoutes);
 app.use(require('./lib/errorHandler'));
 
 // ── Start Server ─────────────────────────────────────────────────────────────
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log('\n🔌 Try-On EXTERNAL API listening on port ' + PORT);
   console.log(`   Health: http://localhost:${PORT}/api/external/health`);
   console.log(`   Google credentials: ${hasGoogleCredentials() ? '✅ Found' : '❌ MISSING'}`);
   console.log(`   Supabase: ${process.env.SUPABASE_URL ? '✅ Configured' : '❌ MISSING'}`);
   console.log(`   Mode: EXTERNAL (B2B API only — no website routes loaded)`);
 });
+require('./lib/gracefulShutdown').install(server, 'external');
