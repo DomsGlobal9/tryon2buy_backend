@@ -21,6 +21,7 @@ const externalRoutes = require('./routes/external.routes');
 
 dotenv.config();
 
+require('./lib/crashGuard').install('external');
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', 1);

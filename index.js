@@ -15,6 +15,7 @@ const kioskRoutes = require('./routes/kiosk.routes');
 
 dotenv.config();
 
+require('./lib/crashGuard').install('index');
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
