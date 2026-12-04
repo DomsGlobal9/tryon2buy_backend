@@ -16,15 +16,13 @@
  */
 const sharp = require('sharp');
 
-let removeBackgroundFn = null;
 async function cutOut(buffer) {
-  if (!removeBackgroundFn) removeBackgroundFn = require('@imgly/background-removal-node').removeBackground;
   // the model works at ~1024px anyway: send it a 1024px copy (much faster decode/encode), small model;
-  // the light pass that follows cleans the edge, so the matte does not need the large model
+  // the light pass that follows cleans the edge, so the matte does not need the large model.
+  // It runs in its own short-lived process (services/cutoutWorker): ~1.1 GB while it works, all
+  // handed back after, and never able to take the web server down with it.
   const small = await sharp(buffer).resize({ height: 1024 }).jpeg({ quality: 92 }).toBuffer();
-  const blob = new Blob([small], { type: 'image/jpeg' });
-  const out = await removeBackgroundFn(blob, { model: process.env.TRYON_SEG_MODEL || 'small', output: { format: 'image/png', type: 'foreground' } });
-  return Buffer.from(await out.arrayBuffer());
+  return require('./cutoutWorker').cutOutInChild(small);
 }
 
 /** Bounding box of alpha > 128, and the mean colour of the opaque pixels. */
