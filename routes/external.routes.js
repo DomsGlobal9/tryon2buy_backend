@@ -2,6 +2,8 @@ const express = require('express');
 const { runTryOn, changeBackgroundWithGemini, modifyOutfitWithGemini } = require('../pipeline');
 const { uploadBase64ToSupabase } = require('../storage');
 const prisma = require('../lib/prisma');
+const crypto = require('crypto');
+const { safeFetch } = require('../lib/safeFetch');
 const { getModelResolution } = require('../prompts');
 
 const router = express.Router();
@@ -16,7 +18,8 @@ function requireApiKey(req, res, next) {
     return res.status(500).json({ error: 'Server misconfigured: API key not set.' });
   }
 
-  if (!apiKey || apiKey !== validKey) {
+  const a = Buffer.from(String(apiKey || '')), b = Buffer.from(validKey);
+  if (!apiKey || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
     return res.status(401).json({ error: 'Unauthorized — invalid or missing x-api-key header.' });
   }
 
@@ -65,6 +68,7 @@ router.post('/api/external/tryon', requireApiKey, async (req, res) => {
     res.json(responsePayload);
   } catch (err) {
     console.error('[External API] Try-On failed:', err.message);
+    if (err.name === 'UnsafeUrlError') return res.status(400).json({ error: err.message });
     res.status(500).json({ error: 'Something went wrong. Please try again.' });
   }
 });
@@ -95,7 +99,7 @@ router.post('/api/external/change-background', requireApiKey, async (req, res) =
     console.log(`[External API] Background change request → ${bg.name}`);
 
     // 1. Download source image (person) to base64
-    const imgResponse = await fetch(imageUrl);
+    const imgResponse = await safeFetch(imageUrl);
     if (!imgResponse.ok) throw new Error('Failed to download source image.');
     const personBase64 = Buffer.from(await imgResponse.arrayBuffer()).toString('base64');
 
@@ -130,6 +134,7 @@ router.post('/api/external/change-background', requireApiKey, async (req, res) =
     res.json(responsePayload);
   } catch (err) {
     console.error('[External API] Background change failed:', err.message);
+    if (err.name === 'UnsafeUrlError') return res.status(400).json({ error: err.message });
     res.status(500).json({ error: 'Something went wrong. Please try again.' });
   }
 });
@@ -160,7 +165,7 @@ router.post('/api/external/modify-outfit', requireApiKey, async (req, res) => {
     console.log(`[External API] Outfit modification request → ${mod.name}`);
 
     // 1. Download source image to base64
-    const imgResponse = await fetch(imageUrl);
+    const imgResponse = await safeFetch(imageUrl);
     if (!imgResponse.ok) throw new Error('Failed to download source image.');
     const personBase64 = Buffer.from(await imgResponse.arrayBuffer()).toString('base64');
 
@@ -190,6 +195,7 @@ router.post('/api/external/modify-outfit', requireApiKey, async (req, res) => {
     res.json(responsePayload);
   } catch (err) {
     console.error('[External API] Outfit modification failed:', err.message);
+    if (err.name === 'UnsafeUrlError') return res.status(400).json({ error: err.message });
     res.status(500).json({ error: 'Something went wrong. Please try again.' });
   }
 });
@@ -250,6 +256,7 @@ router.post('/api/external/drape', requireApiKey, async (req, res) => {
     res.json(responsePayload);
   } catch (err) {
     console.error('[External API] Drape failed:', err.message);
+    if (err.name === 'UnsafeUrlError') return res.status(400).json({ error: err.message });
     res.status(500).json({ error: 'Something went wrong. Please try again.' });
   }
 });

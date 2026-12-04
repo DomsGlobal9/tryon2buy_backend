@@ -14,6 +14,7 @@
  */
 const fs = require('fs');
 const sharp = require('sharp');
+const { safeFetch } = require('./lib/safeFetch'); // caller-given image links: public addresses only
 const { uploadBase64ToSupabase } = require('./storage');
 const { getFullTryOnPrompt, getDupattaStyleId } = require('./prompts');
 
@@ -100,10 +101,7 @@ async function getGoogleAccessToken() {
  * Uses sharp: resize to contain within canvas, white background, flatten alpha.
  */
 async function imageUrlToBase64(imageUrl) {
-  const response = await fetch(imageUrl, {
-    headers: { 'User-Agent': 'Mozilla/5.0' },
-    signal: AbortSignal.timeout(30000),
-  });
+  const response = await safeFetch(imageUrl, { timeoutMs: 30000 });
   if (!response.ok) throw new Error(`Image download failed: HTTP ${response.status}`);
 
   const arrayBuffer = await response.arrayBuffer();
@@ -124,7 +122,7 @@ async function imageUrlToBase64(imageUrl) {
 
 /** Download an image URL as raw bytes (no re-encode). */
 async function fetchImageBuffer(imageUrl, timeoutMs = 30000) {
-  const response = await fetch(imageUrl, { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(timeoutMs) });
+  const response = await safeFetch(imageUrl, { timeoutMs });
   if (!response.ok) throw new Error(`Image download failed: HTTP ${response.status}`);
   return Buffer.from(await response.arrayBuffer());
 }
@@ -197,7 +195,7 @@ async function combineImageUrlsToBase64(urls) {
 
   const buffers = [];
   for (const url of urls) {
-    const response = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(30000) });
+    const response = await safeFetch(url, { timeoutMs: 30000 });
     if (!response.ok) throw new Error(`Image download failed: HTTP ${response.status}`);
     buffers.push(Buffer.from(await response.arrayBuffer()));
   }
