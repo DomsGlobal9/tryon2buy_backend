@@ -305,7 +305,7 @@ async function callVertexTryOn(garmentB64s, personB64) {
  * @param {string} category - The category of the garment (e.g. 'SAREE', 'KURTHI')
  * @returns {string} Base64 image of the try-on result
  */
-async function callGeminiTryOn(garmentB64, personB64, blouseB64 = null, category = 'SAREE', dupattaStyleB64 = null, dupattaStyleId = null) {
+async function callGeminiTryOn(garmentB64, personB64, blouseB64 = null, category = 'SAREE', dupattaStyleB64 = null, dupattaStyleId = null, sareeViews = null) {
   const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
   if (!GEMINI_API_KEY) throw new Error('GEMINI_API_KEY not set in .env');
 
@@ -359,6 +359,23 @@ async function callGeminiTryOn(garmentB64, personB64, blouseB64 = null, category
       { inline_data: { mime_type: "image/png", data: processed } }
     );
   });
+
+  // Close-ups of the same saree, right after the saree itself. They add detail only: the drape,
+  // colour and layout still come from the saree photo above.
+  const SAREE_VIEW_TEXT = {
+    pallu: "SAREE PALLU CLOSE-UP — the same saree's pallu (the decorated end that falls over the shoulder). Reproduce this exact pallu design, motifs, colours and tassels on the pallu of the draped saree:",
+    border: "SAREE BORDER CLOSE-UP — the same saree's border. Reproduce this exact border design, width, zari work and colours along every edge of the draped saree:",
+  };
+  if (isSaree && sareeViews) {
+    for (const view of ['pallu', 'border']) {
+      if (!sareeViews[view]) continue;
+      console.log(`[Vertex Try-On] Saree ${view} close-up detected — injecting into prompt.`);
+      parts.push(
+        { text: SAREE_VIEW_TEXT[view] },
+        { inline_data: { mime_type: "image/png", data: await augmentedResize(sareeViews[view], { keepColour: true }) } }
+      );
+    }
+  }
 
   if (isSaree && blouseProcessed) {
     console.log('[Vertex Try-On] Blouse image detected — injecting into prompt.');
@@ -670,6 +687,11 @@ async function runTryOn(garmentPayload, humanImageUrl, category = 'SAREE', targe
     let garmentUrls = [];
     let sareeUrl = null;
     let blouseUrl = null;
+    // 17 Dec 2026: a saree may come with close-ups of its pallu and its border (optional boxes),
+    // so the model sees the parts a single full photo shows too small. Shown as extra views of
+    // the SAME saree, never as a second garment.
+    let palluUrl = null;
+    let borderUrl = null;
 
     if (typeof garmentPayload === 'string') {
       try {
@@ -678,6 +700,8 @@ async function runTryOn(garmentPayload, humanImageUrl, category = 'SAREE', targe
           garmentUrls = Object.values(parsed);
           sareeUrl = parsed.saree || parsed.full || garmentUrls[0];
           blouseUrl = parsed.blouse || null;
+          palluUrl = parsed.pallu || null;
+          borderUrl = parsed.border || null;
         } else {
           garmentUrls = [garmentPayload];
           sareeUrl = garmentPayload;
@@ -690,6 +714,8 @@ async function runTryOn(garmentPayload, humanImageUrl, category = 'SAREE', targe
       garmentUrls = Object.values(garmentPayload);
       sareeUrl = garmentPayload.saree || garmentPayload.full || garmentUrls[0];
       blouseUrl = garmentPayload.blouse || null;
+      palluUrl = garmentPayload.pallu || null;
+      borderUrl = garmentPayload.border || null;
     }
 
     if (garmentUrls.length === 0 || !sareeUrl) {
@@ -713,17 +739,20 @@ async function runTryOn(garmentPayload, humanImageUrl, category = 'SAREE', targe
     // Every input downloads at the same time (they used to go one after another). Each is
     // prepared exactly as before -- same size, same encoding -- so the picture the model sees,
     // and so the face it keeps, is unchanged. See SPEED_NOTE.
-    const [personB64, dupattaStyleB64, garmentB64s, blouseB64] = await Promise.all([
+    const [personB64, dupattaStyleB64, garmentB64s, blouseB64, palluB64, borderB64] = await Promise.all([
       imageUrlToBase64(humanImageUrl),
       dupattaStyleId ? imageUrlToBase64(dupattaStyleUrl) : null,
       // Saree: the saree photo alone (blouse separate). Others: every uploaded piece, for accuracy.
       Promise.all((isSaree ? [sareeUrl] : garmentUrls).map((url) => imageUrlToBase64(url))),
       isSaree && blouseUrl ? imageUrlToBase64(blouseUrl) : null,
+      isSaree && palluUrl ? imageUrlToBase64(palluUrl) : null,
+      isSaree && borderUrl ? imageUrlToBase64(borderUrl) : null,
     ]);
     t.inputs = Date.now();
 
     console.log(`[Pipeline] Category is ${category || 'SAREE'}. Calling the image model...`);
-    let resultB64 = await callGeminiTryOn(isSaree ? garmentB64s[0] : garmentB64s, personB64, blouseB64, category, dupattaStyleB64, dupattaStyleId);
+    const sareeViews = isSaree ? { pallu: palluB64, border: borderB64 } : null;
+    let resultB64 = await callGeminiTryOn(isSaree ? garmentB64s[0] : garmentB64s, personB64, blouseB64, category, dupattaStyleB64, dupattaStyleId, sareeViews);
     t.model = Date.now();
 
     let resultImageUrl = null;
